@@ -71,16 +71,54 @@ def check_volume_claim(req, docs):
     return False, "no PersistentVolumeClaim named %s is rendered" % name
 
 
-KINDS = {"probe": check_probe, "containerPort": check_container_port, "volumeClaim": check_volume_claim}
+def check_volume_mount(req, docs):
+    name, mount_path = req.get("name"), req.get("mountPath")
+    for doc in docs:
+        for container in containers(doc):
+            for mount in container.get("volumeMounts") or []:
+                if mount.get("name") == name and (mount_path is None or mount.get("mountPath") == mount_path):
+                    return True, "container %s mounts %s at %s" % (container.get("name"), name, mount.get("mountPath"))
+    return False, "no container mounts volume %s at %s" % (name, mount_path)
+
+
+KINDS = {"probe": check_probe, "containerPort": check_container_port,
+         "volumeClaim": check_volume_claim, "volumeMount": check_volume_mount}
+
+
+def values_of(chart_dir):
+    path = os.path.join(chart_dir, "values.yaml")
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as handle:
+        return yaml.safe_load(handle) or {}
+
+
+def lookup(values, dotted):
+    node = values
+    for part in str(dotted).split("."):
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    return node
+
+
+def resolve(req, values):
+    """A requirement may carry a value directly (path, port, name) or point at one in
+    values.yaml with pathRef/portRef/nameRef, so a path or a port is written once."""
+    out = dict(req)
+    for field in ("path", "port", "name", "mountPath"):
+        ref = req.get(field + "Ref")
+        if ref is not None:
+            value = lookup(values, ref)
+            if value is None:
+                out["_unresolved"] = "%s does not resolve in values.yaml" % ref
+            else:
+                out[field] = value
+    return out
 
 
 def requirements_of(chart_dir):
-    path = os.path.join(chart_dir, "values.yaml")
-    if not os.path.exists(path):
-        return []
-    with open(path, encoding="utf-8") as handle:
-        values = yaml.safe_load(handle) or {}
-    return values.get("requirements") or []
+    return values_of(chart_dir).get("requirements") or []
 
 
 def dependency_dirs(chart_dir):
@@ -100,8 +138,17 @@ def dependency_dirs(chart_dir):
 
 
 def evaluate(chart_dir, docs, results, prefix=""):
-    for req in requirements_of(chart_dir):
+    values = values_of(chart_dir)
+    for raw in requirements_of(chart_dir):
+        req = resolve(raw, values)
         rid = prefix + req.get("id", "unnamed")
+        condition = req.get("when")
+        if condition is not None and not lookup(values, condition):
+            results.append((rid, True, "skipped: %s is false in values.yaml" % condition))
+            continue
+        if req.get("_unresolved"):
+            results.append((rid, False, req["_unresolved"]))
+            continue
         if req.get("kind") == "dependency":
             name = req.get("chart")
             dep_dir = dependency_dirs(chart_dir).get(name)
