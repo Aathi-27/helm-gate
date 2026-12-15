@@ -1,0 +1,5 @@
+requirements:
+  - id: datastore-data-volume
+    kind: volumeClaim
+    name: data
+    required: true
