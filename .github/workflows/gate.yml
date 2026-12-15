@@ -1,0 +1,21 @@
+name: helm-gate
+
+# The gate on the pull request: nothing reaches main unless the chart's requirements hold.
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
+      - name: Install the checker's one dependency
+        run: python3 -m pip install --quiet pyyaml
+      - name: Gate the chart
+        run: python3 checker/check.py .
+      - name: Gate the second chart, to prove the checker is not tied to this app
+        run: python3 checker/check.py examples/worker
