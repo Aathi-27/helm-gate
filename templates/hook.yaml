@@ -1,0 +1,30 @@
+{{- if .Values.hook.enabled }}
+# A PostSync hook: runs after Argo CD syncs and goes healthy, and a failing hook fails the sync.
+# NOT VERIFIED. It needs a cluster, network access from the cluster to github.com, and the
+# check image to have python and helm. It is here as the next step, not as a proven path.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-readiness-check
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: check
+          image: python:3.12-slim
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              apt-get update >/dev/null && apt-get install -y --no-install-recommends git curl ca-certificates >/dev/null
+              curl -sSL https://get.helm.sh/helm-v3.16.3-linux-amd64.tar.gz | tar xz -C /tmp
+              mv /tmp/linux-amd64/helm /usr/local/bin/helm
+              git clone --depth 1 https://github.com/Aathi-27/helm-gate /src
+              pip install --quiet pyyaml
+              python /src/checker/check.py /src
+{{- end }}
