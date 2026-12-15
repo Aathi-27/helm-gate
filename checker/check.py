@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Check a chart's declared requirements against its rendered objects.
+"""Derive what an application needs from what it renders, then check it.
 
-No AI, no cluster. It renders the chart with `helm template`, reads the requirements
-block from the chart's values, and looks for each requirement in the rendered output.
+Two sources, never confused:
 
-Direct requirement: declared by this chart. Indirect: a requirement declared by a chart
-this one depends on in Chart.yaml, followed one level per dependency.
+  derived   worked out from the rendered objects: probes that must resolve, ports that must be
+            reachable through a Service, selectors that must match a pod, mounts that must have a
+            volume, env vars that must point at an object that exists. No list, no names, no ports
+            typed anywhere in this file.
+  declared  a chart may still declare a requirement in its values.yaml. That is an override or an
+            addition on top of the derived set, and the report says so per requirement.
 
 Verdicts: PASS (0), FAIL (1), INDETERMINATE (2, the chart could not be rendered).
 """
@@ -30,59 +33,11 @@ def render(helm, chart, sets):
     argv = [helm, "template", "release", chart]
     for item in sets:
         argv += ["--set", item]
-    completed = subprocess.run(argv, capture_output=True, text=True)
-    return completed
+    return subprocess.run(argv, capture_output=True, text=True)
 
 
 def objects(rendered):
     return [d for d in yaml.safe_load_all(rendered) if isinstance(d, dict)]
-
-
-def containers(doc):
-    spec = ((doc.get("spec") or {}).get("template") or {}).get("spec") or {}
-    return spec.get("containers") or []
-
-
-def check_probe(req, docs):
-    path = req.get("path")
-    for doc in docs:
-        for container in containers(doc):
-            probe = container.get("readinessProbe") or {}
-            if ((probe.get("httpGet") or {}).get("path")) == path:
-                return True, "readinessProbe on %s serves %s" % (container.get("name"), path)
-    return False, "no container has a readinessProbe on %s" % path
-
-
-def check_container_port(req, docs):
-    port = req.get("port")
-    for doc in docs:
-        for container in containers(doc):
-            for entry in container.get("ports") or []:
-                if entry.get("containerPort") == port:
-                    return True, "container %s exposes %s" % (container.get("name"), port)
-    return False, "no container exposes port %s" % port
-
-
-def check_volume_claim(req, docs):
-    name = req.get("name")
-    for doc in docs:
-        if doc.get("kind") == "PersistentVolumeClaim" and (doc.get("metadata") or {}).get("name") == name:
-            return True, "PersistentVolumeClaim %s is rendered" % name
-    return False, "no PersistentVolumeClaim named %s is rendered" % name
-
-
-def check_volume_mount(req, docs):
-    name, mount_path = req.get("name"), req.get("mountPath")
-    for doc in docs:
-        for container in containers(doc):
-            for mount in container.get("volumeMounts") or []:
-                if mount.get("name") == name and (mount_path is None or mount.get("mountPath") == mount_path):
-                    return True, "container %s mounts %s at %s" % (container.get("name"), name, mount.get("mountPath"))
-    return False, "no container mounts volume %s at %s" % (name, mount_path)
-
-
-KINDS = {"probe": check_probe, "containerPort": check_container_port,
-         "volumeClaim": check_volume_claim, "volumeMount": check_volume_mount}
 
 
 def values_of(chart_dir):
@@ -103,8 +58,6 @@ def lookup(values, dotted):
 
 
 def resolve(req, values):
-    """A requirement may carry a value directly (path, port, name) or point at one in
-    values.yaml with pathRef/portRef/nameRef, so a path or a port is written once."""
     out = dict(req)
     for field in ("path", "port", "name", "mountPath"):
         ref = req.get(field + "Ref")
@@ -117,8 +70,157 @@ def resolve(req, values):
     return out
 
 
-def requirements_of(chart_dir):
-    return values_of(chart_dir).get("requirements") or []
+def pod_spec(doc):
+    return ((doc.get("spec") or {}).get("template") or {}).get("spec") or {}
+
+
+def all_containers(docs):
+    for doc in docs:
+        if doc.get("kind") in ("Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job"):
+            for container in pod_spec(doc).get("containers") or []:
+                yield doc, container
+
+
+def services(docs):
+    return [d for d in docs if d.get("kind") == "Service"]
+
+
+def derive(docs):
+    out = []
+    svc_list = services(docs)
+    by_name = {(d.get("kind"), (d.get("metadata") or {}).get("name")): d for d in docs}
+    svc_names = {(s.get("metadata") or {}).get("name"): s for s in svc_list}
+
+    for doc, container in all_containers(docs):
+        name = container.get("name")
+        ports = container.get("ports") or []
+        port_names = {p.get("name") for p in ports if p.get("name")}
+        port_numbers = {p.get("containerPort") for p in ports}
+
+        for probe_kind in ("readinessProbe", "livenessProbe", "startupProbe"):
+            probe = container.get(probe_kind) or {}
+            target = (probe.get("httpGet") or probe.get("tcpSocket") or {}).get("port")
+            if target is None:
+                continue
+            ok = target in port_names or target in port_numbers
+            out.append({"id": "derived/%s/%s-targets-a-declared-port" % (name, probe_kind), "ok": ok,
+                        "source": "derived",
+                        "detail": ("%s points at port %r, which the container declares" % (probe_kind, target))
+                                  if ok else
+                                  ("%s points at port %r, which the container does not declare" % (probe_kind, target))})
+
+        for port in ports:
+            number, pname = port.get("containerPort"), port.get("name")
+            reachable = False
+            for svc in svc_list:
+                for sp in (svc.get("spec") or {}).get("ports") or []:
+                    target = sp.get("targetPort")
+                    if target == pname or target == number or (target is None and sp.get("port") == number):
+                        reachable = True
+            out.append({"id": "derived/%s/port-%s-reachable" % (name, number), "ok": reachable,
+                        "source": "derived",
+                        "detail": ("port %s is reachable through a Service" % number) if reachable
+                                  else ("port %s is not reachable through any Service" % number)})
+
+        volumes = {v.get("name") for v in (pod_spec(doc).get("volumes") or [])}
+        mounts = {m.get("name") for m in (container.get("volumeMounts") or [])}
+        for mount in mounts:
+            ok = mount in volumes
+            out.append({"id": "derived/%s/mount-%s-has-a-volume" % (name, mount), "ok": ok,
+                        "source": "derived",
+                        "detail": ("volume %s is declared for mount %s" % (mount, mount)) if ok
+                                  else ("mount %s has no matching volume" % mount)})
+        for volume in volumes - mounts:
+            out.append({"id": "derived/%s/volume-%s-is-used" % (name, volume), "ok": True,
+                        "source": "derived", "advisory": True,
+                        "detail": "volume %s is declared but never mounted (advisory)" % volume})
+
+        for env in container.get("env") or []:
+            ekey = env.get("name")
+            value_from = env.get("valueFrom") or {}
+            ref = value_from.get("configMapKeyRef") or value_from.get("secretKeyRef") or {}
+            if ref:
+                kind = "ConfigMap" if value_from.get("configMapKeyRef") else "Secret"
+                ok = (kind, ref.get("name")) in by_name
+                out.append({"id": "derived/%s/env-%s-object-exists" % (name, ekey), "ok": ok,
+                            "source": "derived",
+                            "detail": ("%s %s exists" % (kind, ref.get("name"))) if ok
+                                      else ("%s %s is referenced but not rendered" % (kind, ref.get("name")))})
+            value = env.get("value")
+            if isinstance(value, str) and ":" in value and "://" not in value:
+                host, _, port = value.partition(":")
+                if host in svc_names and port.isdigit():
+                    ports = [p.get("port") for p in (svc_names[host].get("spec") or {}).get("ports") or []]
+                    ok = int(port) in ports
+                    out.append({"id": "derived/%s/env-%s-service-port-exists" % (name, ekey), "ok": ok,
+                                "source": "derived",
+                                "detail": ("%s points at Service %s port %s, which exists" % (ekey, host, port)) if ok
+                                          else ("%s points at Service %s port %s, which it does not expose" % (ekey, host, port))})
+                elif port.isdigit() and "." not in host:
+                    out.append({"id": "derived/%s/env-%s-service-exists" % (name, ekey), "ok": False,
+                                "source": "derived",
+                                "detail": "%s points at %s:%s but no Service %s is rendered" % (ekey, host, port, host)})
+
+        image = container.get("image") or ""
+        tag = image.rsplit(":", 1)[1] if ":" in image.rsplit("/", 1)[-1] else ""
+        pinned = bool(tag) and tag != "latest"
+        out.append({"id": "derived/%s/image-is-pinned" % name, "ok": pinned,
+                    "source": "derived", "advisory": True,
+                    "detail": ("image %s is pinned" % image) if pinned
+                              else ("image %r has no fixed tag, so two deploys can differ (advisory)" % image)})
+
+    for svc in svc_list:
+        selector = (svc.get("spec") or {}).get("selector") or {}
+        if not selector:
+            continue
+        matched = False
+        for doc in docs:
+            labels = ((doc.get("spec") or {}).get("template") or {}).get("metadata", {}).get("labels") or {}
+            if all(labels.get(k) == v for k, v in selector.items()):
+                matched = True
+        out.append({"id": "derived/service-%s/selector-matches-a-pod" % (svc.get("metadata") or {}).get("name"),
+                    "ok": matched, "source": "derived",
+                    "detail": "Service selector matches a pod template" if matched
+                              else "Service selector matches no pod template, so it routes nowhere"})
+    return out
+
+
+def check_probe(req, docs):
+    path = req.get("path")
+    for doc, container in all_containers(docs):
+        if ((container.get("readinessProbe") or {}).get("httpGet") or {}).get("path") == path:
+            return True, "readinessProbe on %s serves %s" % (container.get("name"), path)
+    return False, "no container has a readinessProbe on %s" % path
+
+
+def check_container_port(req, docs):
+    port = req.get("port")
+    for doc, container in all_containers(docs):
+        for entry in container.get("ports") or []:
+            if entry.get("containerPort") == port:
+                return True, "container %s exposes %s" % (container.get("name"), port)
+    return False, "no container exposes port %s" % port
+
+
+def check_volume_claim(req, docs):
+    name = req.get("name")
+    for doc in docs:
+        if doc.get("kind") == "PersistentVolumeClaim" and (doc.get("metadata") or {}).get("name") == name:
+            return True, "PersistentVolumeClaim %s is rendered" % name
+    return False, "no PersistentVolumeClaim named %s is rendered" % name
+
+
+def check_volume_mount(req, docs):
+    name, mount_path = req.get("name"), req.get("mountPath")
+    for doc, container in all_containers(docs):
+        for mount in container.get("volumeMounts") or []:
+            if mount.get("name") == name and (mount_path is None or mount.get("mountPath") == mount_path):
+                return True, "container %s mounts %s at %s" % (container.get("name"), name, mount.get("mountPath"))
+    return False, "no container mounts volume %s at %s" % (name, mount_path)
+
+
+KINDS = {"probe": check_probe, "containerPort": check_container_port,
+         "volumeClaim": check_volume_claim, "volumeMount": check_volume_mount}
 
 
 def dependency_dirs(chart_dir):
@@ -130,48 +232,65 @@ def dependency_dirs(chart_dir):
         name = dep.get("name")
         repo = dep.get("repository") or ""
         candidate = os.path.join(chart_dir, "charts", name)
-        if repo.startswith("file://") and os.path.isdir(repo[len("file://"):] if os.path.isabs(repo[len("file://"):]) else os.path.join(chart_dir, repo[len("file://"):])):
-            candidate = repo[len("file://"):] if os.path.isabs(repo[len("file://"):]) else os.path.join(chart_dir, repo[len("file://"):])
+        if repo.startswith("file://"):
+            rest = repo[len("file://"):]
+            candidate = rest if os.path.isabs(rest) else os.path.join(chart_dir, rest)
         if os.path.isdir(candidate):
             found[name] = candidate
     return found
 
 
-def evaluate(chart_dir, docs, results, prefix=""):
+def declared(chart_dir, docs, prefix=""):
     values = values_of(chart_dir)
-    for raw in requirements_of(chart_dir):
+    out = []
+    for raw in values.get("requirements") or []:
         req = resolve(raw, values)
         rid = prefix + req.get("id", "unnamed")
         condition = req.get("when")
         if condition is not None and not lookup(values, condition):
-            results.append((rid, True, "skipped: %s is false in values.yaml" % condition))
+            out.append({"id": rid, "ok": True, "advisory": True, "source": "declared",
+                        "detail": "skipped: %s is false" % condition})
             continue
         if req.get("_unresolved"):
-            results.append((rid, False, req["_unresolved"]))
+            out.append({"id": rid, "ok": False, "source": "declared", "detail": req["_unresolved"]})
             continue
         if req.get("kind") == "dependency":
             name = req.get("chart")
             dep_dir = dependency_dirs(chart_dir).get(name)
             if not dep_dir:
-                results.append((rid, False, "declared dependency %s is not present in charts/" % name))
+                out.append({"id": rid, "ok": False, "source": "declared",
+                            "detail": "declared dependency %s is not present in charts/" % name})
                 continue
             dep_docs = [d for d in docs if name in str(((d.get("metadata") or {}).get("labels") or {}).get("app", ""))
                         or name in str((d.get("metadata") or {}).get("name", ""))]
-            results.append((rid, True, "dependency %s is present in the rendered output" % name))
-            evaluate(dep_dir, dep_docs, results, prefix=rid + "/")
+            out.append({"id": rid, "ok": True, "source": "declared",
+                        "detail": "dependency %s is present in the rendered output" % name})
+            out.extend(declared(dep_dir, dep_docs, prefix=rid + "/"))
             continue
         checker = KINDS.get(req.get("kind"))
         if not checker:
-            results.append((rid, False, "unknown requirement kind %r" % req.get("kind")))
+            out.append({"id": rid, "ok": False, "source": "declared",
+                        "detail": "unknown requirement kind %r" % req.get("kind")})
             continue
         ok, detail = checker(req, docs)
-        results.append((rid, ok, detail))
+        out.append({"id": rid, "ok": ok, "detail": detail, "source": "declared"})
+    return out
+
+
+def merge(derived, decl):
+    by_id = {d["id"]: d for d in derived}
+    for item in decl:
+        if item["id"] in by_id:
+            item = dict(item, source="derived+declared (declared overrides)")
+        by_id[item["id"]] = item
+    return list(by_id.values())
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Check declared chart requirements against rendered objects.")
+    parser = argparse.ArgumentParser(description="Derive and check a chart's requirements against its rendered objects.")
     parser.add_argument("chart", nargs="?", default=".", help="chart directory")
     parser.add_argument("--set", dest="sets", action="append", default=[], help="helm --set, repeatable")
+    parser.add_argument("--advisory", action="store_true", help="show advisory findings too")
     args = parser.parse_args()
 
     helm = helm_binary()
@@ -189,14 +308,20 @@ def main():
         return 2
 
     docs = objects(completed.stdout)
-    results = []
-    evaluate(args.chart, docs, results)
+    results = merge(derive(docs), declared(args.chart, docs))
+    hard = [r for r in results if not r.get("advisory")]
+    failed = [r for r in hard if not r["ok"]]
 
-    failed = [r for r in results if not r[1]]
     print("verdict: %s" % ("FAIL" if failed else "PASS"))
-    for rid, ok, detail in results:
-        print("  %-4s %-28s %s" % ("ok" if ok else "MISS", rid, detail))
-    print("  %d requirement(s), %d unsatisfied" % (len(results), len(failed)))
+    for r in hard:
+        print("  %-4s %-56s %s" % ("ok" if r["ok"] else "MISS", r["id"], r["detail"]))
+        print("       source: %s" % r["source"])
+    if args.advisory:
+        for r in [x for x in results if x.get("advisory")]:
+            print("  adv  %-56s %s" % (r["id"], r["detail"]))
+    derived_n = len([r for r in hard if r["source"].startswith("derived")])
+    print("  %d requirement(s): %d derived from the rendered objects, %d declared, %d unsatisfied"
+          % (len(hard), derived_n, len(hard) - derived_n, len(failed)))
     return 1 if failed else 0
 
 
