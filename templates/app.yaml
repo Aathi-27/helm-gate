@@ -2,8 +2,10 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .Release.Name }}-web
+  labels:
+    app: {{ .Release.Name }}-web
 spec:
-  replicas: 1
+  replicas: {{ .Values.app.replicas }}
   selector:
     matchLabels:
       app: {{ .Release.Name }}-web
@@ -11,31 +13,42 @@ spec:
     metadata:
       labels:
         app: {{ .Release.Name }}-web
+      annotations:
+        prometheus.io/scrape: {{ .Values.app.metrics.enabled | quote }}
+        prometheus.io/port: {{ .Values.app.ports.metrics | quote }}
+        prometheus.io/path: {{ .Values.app.metrics.path | quote }}
     spec:
       containers:
         - name: web
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: "{{ .Values.app.image.repository }}:{{ .Values.app.image.tag }}"
+          imagePullPolicy: {{ .Values.app.image.pullPolicy }}
           ports:
             - name: http
-              containerPort: 8080
-            {{- if .Values.metrics.enabled }}
+              containerPort: {{ .Values.app.ports.http }}
+            {{- if .Values.app.metrics.enabled }}
             - name: metrics
-              containerPort: 9090
+              containerPort: {{ .Values.app.ports.metrics }}
             {{- end }}
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: {{ .Values.app.probePath }}
               port: http
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: {{ .Release.Name }}-web
+  labels:
+    app: {{ .Release.Name }}-web
 spec:
   selector:
     app: {{ .Release.Name }}-web
   ports:
     - name: http
-      port: 80
+      port: {{ .Values.app.service.port }}
       targetPort: http
+    {{- if .Values.app.metrics.enabled }}
+    - name: metrics
+      port: {{ .Values.app.ports.metrics }}
+      targetPort: metrics
+    {{- end }}
