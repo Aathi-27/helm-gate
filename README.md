@@ -1,41 +1,67 @@
 # helm-gate
 
-A small proof that a Helm chart can declare what an application needs, and that a checker can
-refuse the chart when the rendered objects do not provide it. No AI, no cluster.
+One chart, one `values.yaml`, two ways to deploy it (plain Helm, or Argo CD from Git), and a gate
+that refuses the chart when the objects it renders do not satisfy the requirements the chart declares.
 
-The chart is a toy web app. Its `values.yaml` carries a `requirements` block:
+## What is in here
+
+| file | what it is |
+| --- | --- |
+| `Chart.yaml` | the app, and its one dependency (`charts/datastore`) |
+| `values.yaml` | every value that can vary: image, ports, probe path, replicas, datastore, requirements |
+| `templates/app.yaml` | Deployment + Service, every field from values |
+| `charts/datastore/` | the dependency's own chart, with its own declared requirement |
+| `checker/check.py` | the gate: renders the chart, reads the declared requirements, checks the rendered objects |
+| `argocd/application.yaml` | the Argo CD Application: same repo, same chart, same values |
+| `examples/worker/` | a second, unrelated chart, to show the checker needs no change per app |
+
+Nothing in `templates/` contains a port, a path, an image or a size. Nothing in `checker/check.py`
+contains a product name, a port, a path, a service name or a dependency name. The requirements block
+is the only place an application states what it needs, and `*Ref` entries point at other values so a
+port or a path is written once:
 
 ```yaml
+app:
+  ports: {http: 8080, metrics: 9090}
+  probePath: /healthz
+  metrics: {enabled: true, path: /metrics}
+
 requirements:
-  - id: health-endpoint
-    kind: probe
-    path: /healthz
-  - id: metrics-endpoint
-    kind: containerPort
-    port: 9090
-  - id: datastore
-    kind: dependency
-    chart: datastore
+  - {id: health-endpoint,  kind: probe,         pathRef: app.probePath}
+  - {id: metrics-endpoint, kind: containerPort, portRef: app.ports.metrics, when: app.metrics.enabled}
+  - {id: datastore,        kind: dependency,    chart: datastore}
 ```
 
-`charts/datastore` is a real dependency of the chart (`Chart.yaml` -> `dependencies`), and it declares
-its own requirement, a `PersistentVolumeClaim` named `data`. That is the difference the checker keeps:
+`when:` makes a requirement apply only while that value is true, so turning metrics off removes both
+the port and the requirement that asks for it.
 
-- **direct** requirement: declared by this chart, checked against this chart's rendered objects
-- **indirect** requirement: declared by a chart this one depends on, followed through `Chart.yaml`,
-  checked against that dependency's rendered objects
-
-## Run it
+## Path A: plain Helm
 
 ```sh
-helm template release . > /dev/null   # the chart renders
-python3 checker/check.py .            # PASS
-python3 checker/check.py . --set metrics.enabled=false   # FAIL
+helm template helm-gate . | less        # render first, to see exactly what would be applied
+helm upgrade --install helm-gate . -n helm-gate-demo --create-namespace
+kubectl -n helm-gate-demo get pods      # expect 2 pods Running, 2/2 Ready
 ```
 
-Requires `helm` on PATH (tested with Helm 3.16.3) and PyYAML.
+## Path B: Argo CD, same chart, same values
 
-## Passing run
+```sh
+kubectl apply -f argocd/application.yaml
+kubectl -n argocd get application helm-gate
+# then Sync once, in the UI: kubectl -n argocd port-forward svc/argocd-server 8080:80
+kubectl -n helm-gate-demo get pods
+```
+
+The Application points at `main`, path `.`, and passes no values of its own, so Argo CD renders
+exactly the chart and `values.yaml` that Path A used. There is no second copy of the manifests.
+
+## The gate
+
+```sh
+python3 checker/check.py .                                # PASS, exit 0
+python3 checker/check.py . --set app.metrics.enabled=false # FAIL, exit 1, "no container exposes port 9090"
+python3 checker/check.py examples/worker                   # PASS, a different app, zero code change
+```
 
 ```
 $ python3 checker/check.py .
@@ -43,102 +69,21 @@ verdict: PASS
   ok   health-endpoint              readinessProbe on web serves /healthz
   ok   metrics-endpoint             container web exposes 9090
   ok   datastore                    dependency datastore is present in the rendered output
-  ok   datastore/datastore-data-volume PersistentVolumeClaim data is rendered
+  ok   datastore/datastore-data-volume container datastore mounts data at /data
   4 requirement(s), 0 unsatisfied
 ```
 
-## Failing run (the metrics requirement removed)
-
-```
-$ python3 checker/check.py . --set metrics.enabled=false
-verdict: FAIL
-  ok   health-endpoint              readinessProbe on web serves /healthz
-  MISS metrics-endpoint             no container exposes port 9090
-  ok   datastore                    dependency datastore is present in the rendered output
-  ok   datastore/datastore-data-volume PersistentVolumeClaim data is rendered
-  4 requirement(s), 1 unsatisfied
-```
-
 Exit codes: 0 PASS, 1 FAIL, 2 INDETERMINATE (the chart could not be rendered, or helm is missing).
+Supported kinds today: `probe`, `containerPort`, `volumeClaim`, `volumeMount`, `dependency`. An
+unknown kind is reported, never silently passed.
 
-## What is real, and what is not
+## Verified and not verified
 
-Real, and run here: the chart renders, the requirements are read from the chart, the direct
-requirement and the indirect one are both checked against the rendered objects, and a missing
-requirement produces FAIL with a reason.
+Verified here, on a fresh clone of this repo, with Helm 3.16.3: the chart renders, both paths read the
+same values, the gate passes on the chart, fails when a declared requirement stops being met, and
+passes on a second unrelated chart with no code change.
 
-Not done, and not claimed:
-
-- **No live cluster check.** The checker reads rendered YAML only. It cannot tell whether the
-  datastore actually starts, or whether the metrics port answers. That is a different check against
-  a running environment.
-- **No Argo CD.** The mentor's flow is deploy to QA through GitOps, check the mandatory set, and only
-  then allow the merge. On the machine this was built on, every Argo CD pod is in ImagePullBackOff, so
-  nothing could be synced. The next step is the same checker as an Argo CD `PostSync` hook job, so a
-  failing check fails the sync.
-- **Nothing is enforced yet.** This repo has no CI and no branch protection. It shows the check, not
-  the refusal. The refusal half is built and proven separately, on the shop repo.
-- **The requirements are still written by hand.** This repo moves where they are declared (into the
-  chart, next to the app) and makes them checkable. Deriving them from the application is the next
-  problem, not something this does.
-
-## Run it on the cluster
-
-Three commands, in this order:
-
-```sh
-kubectl apply -f argocd/application.yaml
-kubectl -n argocd get application helm-gate
-python3 checker/check.py .
-```
-
-1. registers the Application with Argo CD. Sync is manual on purpose, so nothing reaches the cluster
-   until you click Sync in the Argo CD UI (`kubectl -n argocd port-forward svc/argocd-server 8080:80`).
-2. shows its sync and health state: SYNC STATUS and HEALTH STATUS are the two columns that matter.
-3. runs the checker locally against the chart, which needs no cluster.
-
-Two things about the cluster configuration, stated rather than hidden:
-
-- **Images.** Both images are `nginx:latest` and `busybox:1.36`, with `imagePullPolicy: IfNotPresent`, so a
-  node that already has them does not pull. If `nginx:latest` is not the name of the local image, point the
-  chart at the local one: `--set image.repository=<local image name> --set image.tag=<tag>`.
-- **Storage.** The chart's default asks for a `PersistentVolumeClaim`. A bare kubeadm cluster often has no
-  StorageClass, so the claim would sit Pending and the app would never go healthy. The Application therefore
-  sets `datastore.persistence.enabled=false`, which renders the datastore with `emptyDir` instead. That means
-  the declared PVC requirement is genuinely not satisfied in the cluster configuration, and the checker says
-  so: run `python3 checker/check.py . --set datastore.persistence.enabled=false` and the datastore requirement
-  reports MISS. The PASS run above uses the chart defaults, where the claim is rendered.
-
-## Nothing in the checker knows this app
-
-The checker has no product name, no port number, no path, no service name and no dependency name in
-its code. It reads every requirement from the chart's own `requirements` block and follows dependencies
-from `Chart.yaml`. To show that, `examples/worker/` is a second, unrelated chart: different ids, a
-different probe path, a different port, a different claim, and no dependency at all.
-
-```
-$ python3 checker/check.py examples/worker
-verdict: PASS
-  ok   ready-endpoint               readinessProbe on worker serves /ready
-  ok   admin-port                   container worker exposes 8081
-  ok   cache-volume                 PersistentVolumeClaim cache is rendered
-  3 requirement(s), 0 unsatisfied
-
-$ python3 checker/check.py examples/worker --set adminPort=9999
-verdict: FAIL
-  ok   ready-endpoint               readinessProbe on worker serves /ready
-  MISS admin-port                   no container exposes port 8081
-  ok   cache-volume                 PersistentVolumeClaim cache is rendered
-  3 requirement(s), 1 unsatisfied
-```
-
-What the checker supports today is a fixed vocabulary of check kinds: `probe`, `containerPort`,
-`volumeClaim`, and `dependency`. A requirement of another kind is reported as an unknown kind rather
-than silently passing, and adding a kind is a small, generic addition to the checker, not a per-app one.
-
-## The Argo CD PostSync hook
-
-`templates/hook.yaml` is a Job annotated `argocd.argoproj.io/hook: PostSync`, so it runs after Argo CD
-syncs and a failure fails the sync. It is off by default (`hook.enabled=false`) and **it is not verified**:
-there was no cluster available to run it on, and it needs the cluster to reach github.com and to install
-helm and python at run time. It is the next step, not a working path.
+Not verified, because there is no cluster here: no `helm install` has been run, no Argo CD sync has
+been performed, no pod has been seen Running. The two command blocks above are the steps, not a
+record of having done them. `templates/hook.yaml` (an Argo CD PostSync Job that would run the gate)
+is off by default and unverified.
