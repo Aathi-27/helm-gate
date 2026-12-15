@@ -1,0 +1,5 @@
+apiVersion: v2
+name: worker
+description: A different app with a different set of declared requirements. Proves the checker needs no change per application.
+type: application
+version: 0.1.0
