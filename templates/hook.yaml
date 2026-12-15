@@ -1,4 +1,4 @@
-{{- if .Values.hook.enabled }}
+{{- if and .Values.hook .Values.hook.enabled }}
 # A PostSync hook: runs after Argo CD syncs and goes healthy, and a failing hook fails the sync.
 # NOT VERIFIED. It needs a cluster, network access from the cluster to github.com, and the
 # check image to have python and helm. It is here as the next step, not as a proven path.
