@@ -1,5 +1,9 @@
+persistence:
+  # true renders a PersistentVolumeClaim (what the requirement below asks for).
+  # false uses emptyDir, for a bare cluster where no StorageClass can bind a claim.
+  enabled: true
+
 requirements:
   - id: datastore-data-volume
     kind: volumeClaim
     name: data
-    required: true
