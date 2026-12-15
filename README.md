@@ -150,3 +150,55 @@ ought to exist, whether this app needs a datastore at all, whether a queue must 
 threshold makes an alert meaningful: none of that is in the rendered objects, so none of it is
 derived. Those stay declared, in the chart, marked `declared` in the report. The derived set proves the
 chart is internally consistent; it cannot prove the chart is complete.
+
+## One continuous flow: commit, gate, merge, Argo applies
+
+The Application now has automated sync with self-heal and no prune. What that means end to end:
+
+1. a change goes to a branch and a pull request,
+2. `.github/workflows/gate.yml` runs `checker/check.py` on that pull request, so a chart whose
+   requirements do not hold shows red and should not be merged,
+3. merging to main is the only thing that reaches the cluster,
+4. Argo CD is watching main and applies it with nobody touching anything. A manual edit in the
+   cluster is reverted by self-heal.
+
+### The one command
+
+```sh
+./scripts/demo-scale.sh 2
+```
+
+It branches, sets `app.replicas` to 2 in `values.yaml`, commits, pushes, opens the pull request, waits
+for the gate, merges, then watches the pods. What you should see, with no other command: the gate check
+green on the pull request, the merge, and then a second `helm-gate-web` pod appear as Argo CD applies
+the change:
+
+```
+$ kubectl -n helm-gate-demo get pods
+NAME                               READY   STATUS    RESTARTS   AGE
+helm-gate-datastore-...            1/1     Running   0          12m
+helm-gate-web-...                  1/1     Running   0          12m
+helm-gate-web-...                  1/1     Running   0          8s     <- the new replica, from Git alone
+```
+
+If `gh` is not installed the script prints the pull request URL instead; merge it in the browser and the
+last step is still Argo CD applying it with no command.
+
+### Helm and Argo CD on the same objects, and why that must not surprise you
+
+Both can manage the same Deployment, and if both do, they fight: a `helm upgrade` reverts what Argo CD
+applied, and the next Argo CD sync reverts the Helm upgrade. Pick one owner. For this flow Argo CD is
+the owner, so before turning on auto-sync, hand the objects over once:
+
+```sh
+helm uninstall helm-gate -n helm-gate-demo    # removes the Helm release record and its objects
+kubectl apply -f argocd/application.yaml      # Argo CD now creates and owns them
+```
+
+After that, do not run `helm upgrade` against this namespace again; Git plus Argo CD is the way in. The
+Helm path still exists for a cluster without Argo CD: `helm upgrade --install` in a different namespace,
+or before Argo CD is installed.
+
+No prune, on purpose. With `prune: false`, an object removed from Git stays in the cluster until a
+person deletes it. On a single shared VM that is the safe side of the trade: prune is the setting that
+can delete a namespace mid-demo.
