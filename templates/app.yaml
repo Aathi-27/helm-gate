@@ -1,3 +1,30 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-web-conf
+  labels:
+    app: {{ .Release.Name }}-web
+data:
+  default.conf: |
+    # Written from values.yaml, so the chart's own defaults are what the container serves.
+    server {
+      listen {{ .Values.app.ports.http }};
+      location = {{ .Values.app.probePath }} {
+        access_log off;
+        return 200 "ok\n";
+      }
+{{- if .Values.app.metrics.enabled }}
+      location = {{ .Values.app.metrics.path }} {
+        access_log off;
+        default_type text/plain;
+        return 200 "# HELP helm_gate_up 1 if the app is up\n# TYPE helm_gate_up gauge\nhelm_gate_up 1\n";
+      }
+{{- end }}
+      location / {
+        return 200 "helm-gate\n";
+      }
+    }
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -33,6 +60,16 @@ spec:
             httpGet:
               path: {{ .Values.app.probePath }}
               port: http
+            initialDelaySeconds: {{ .Values.app.probe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.app.probe.periodSeconds }}
+          volumeMounts:
+            - name: web-conf
+              mountPath: /etc/nginx/conf.d/default.conf
+              subPath: default.conf
+      volumes:
+        - name: web-conf
+          configMap:
+            name: {{ .Release.Name }}-web-conf
 {{- if .Values.app.service.enabled }}
 ---
 apiVersion: v1
