@@ -87,3 +87,66 @@ Not verified, because there is no cluster here: no `helm install` has been run, 
 been performed, no pod has been seen Running. The two command blocks above are the steps, not a
 record of having done them. `templates/hook.yaml` (an Argo CD PostSync Job that would run the gate)
 is off by default and unverified.
+
+## The requirements are derived, not typed
+
+The gate works out what an app needs from what it renders. `checker/check.py` has no list of
+requirements, no product name, no port and no path in it. From the rendered objects it derives, for
+every workload:
+
+- every probe must point at a port the container actually declares
+- every containerPort must be reachable through some Service
+- every Service selector must match a pod template, or the Service routes nowhere
+- every volumeMount must have a volume behind it
+- every env var that references a ConfigMap or Secret must reference one that is rendered, and every
+  env var of the form `host:port` must point at a Service that exposes that port
+- the image must be pinned (advisory, not a failure)
+
+A chart may still declare requirements in `values.yaml`. Those are an override or an addition on top of
+the derived set, never the source of truth, and every line of the report says where the requirement came
+from: `derived`, `declared`, or `derived+declared (declared overrides)`.
+
+```
+$ python3 checker/check.py .
+verdict: PASS
+  ok   derived/web/readinessProbe-targets-a-declared-port       readinessProbe points at port 'http', ...
+  ok   derived/web/port-8080-reachable                          port 8080 is reachable through a Service
+  ok   derived/service-release-web/selector-matches-a-pod       Service selector matches a pod template
+  ok   health-endpoint                                          readinessProbe on web serves /healthz
+       source: declared
+  9 requirement(s): 5 derived from the rendered objects, 4 declared, 0 unsatisfied
+```
+
+A failure that comes only from the derived set, with no declared requirement involved:
+
+```
+$ python3 checker/check.py . --set app.service.enabled=false
+verdict: FAIL
+  MISS derived/web/port-8080-reachable    port 8080 is not reachable through any Service
+  MISS derived/web/port-9090-reachable    port 9090 is not reachable through any Service
+  8 requirement(s): 4 derived from the rendered objects, 4 declared, 2 unsatisfied
+```
+
+The same checker on the second chart, no edit to the checker and no requirement list to copy:
+
+```
+$ python3 checker/check.py examples/worker
+verdict: PASS
+  7 requirement(s): 4 derived from the rendered objects, 3 declared, 0 unsatisfied
+```
+
+That run is why `examples/worker` has a Service it did not have before: the derived set found that its
+admin port was reachable by nothing, and the chart was fixed, not the checker.
+
+### What is derived mechanically, and what still needs a person
+
+Derived, with no human input: the structural necessities above. If a probe points at a port the
+container does not declare, if a port has no Service, if a selector matches no pod, if a mount has no
+volume, if an env var points at an object or a Service that is not there, the gate finds it in the
+rendered YAML.
+
+Not derived, and this is the honest limit: what the app *should* require. Whether a metrics endpoint
+ought to exist, whether this app needs a datastore at all, whether a queue must be reachable, which
+threshold makes an alert meaningful: none of that is in the rendered objects, so none of it is
+derived. Those stay declared, in the chart, marked `declared` in the report. The derived set proves the
+chart is internally consistent; it cannot prove the chart is complete.
