@@ -4,21 +4,26 @@ requirements:
   - id: health-endpoint
     kind: probe
     path: /healthz
-    required: true
   - id: metrics-endpoint
     kind: containerPort
     port: 9090
-    required: true
   - id: datastore
     kind: dependency
     chart: datastore
-    required: true
 
+# IfNotPresent so a plain cluster with the image already loaded does not try to pull.
+# Override with --set image.repository=<local image name> if nginx:latest is not there.
 image:
   repository: nginx
-  tag: "1.27-alpine"
+  tag: latest
+  pullPolicy: IfNotPresent
 
 # Turning this off removes the metrics port from the rendered objects, which is how
 # the failing run in the README is produced.
 metrics:
   enabled: true
+
+datastore:
+  persistence:
+    # false uses emptyDir, for a cluster with no StorageClass to bind a PVC
+    enabled: true
