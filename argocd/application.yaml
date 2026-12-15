@@ -1,5 +1,9 @@
-# Path B: Argo CD renders the same chart from the same Git, with the same values.yaml.
-# Manual sync on purpose: nothing is applied until a person clicks Sync.
+# Argo CD renders this repo's chart and keeps the cluster at what Git says.
+#
+# automated.selfHeal: a change merged to main reaches the cluster with nobody touching it, and a
+# manual edit in the cluster is reverted. There is deliberately NO prune: prune is what deletes
+# objects that disappear from Git, and on a single shared VM that is the setting that can take a
+# namespace with it. Without prune, a removed object stays until a person deletes it.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
@@ -17,5 +21,14 @@ spec:
     server: https://kubernetes.default.svc
     namespace: helm-gate-demo
   syncPolicy:
+    automated:
+      selfHeal: true
+      prune: false
     syncOptions:
       - CreateNamespace=true
+    retry:
+      limit: 3
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 2m
