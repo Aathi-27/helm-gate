@@ -27,3 +27,7 @@ datastore:
   persistence:
     # false uses emptyDir, for a cluster with no StorageClass to bind a PVC
     enabled: true
+
+hook:
+  # the PostSync hook Job in templates/hook.yaml is unverified; off by default
+  enabled: false
