@@ -41,3 +41,15 @@ spec:
   resources:
     requests:
       storage: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-worker-admin
+spec:
+  selector:
+    app: {{ .Release.Name }}-worker
+  ports:
+    - name: admin
+      port: {{ .Values.adminPort | default 8081 }}
+      targetPort: admin
