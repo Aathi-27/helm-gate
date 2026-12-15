@@ -1,32 +1,45 @@
-# The requirements block is the whole point of this repo: the app declares what it
-# needs to be considered ready, and the checker reads it from the rendered chart.
+# Every value that can vary lives here. The templates contain no numbers or names of their own.
+
+app:
+  image:
+    repository: nginx
+    tag: latest
+    pullPolicy: IfNotPresent
+  ports:
+    http: 8080
+    metrics: 9090
+  service:
+    port: 80
+  probePath: /healthz
+  metrics:
+    # false removes the metrics port and Service, which is how the failing run is produced
+    enabled: true
+    path: /metrics
+  replicas: 1
+
+datastore:
+  image:
+    repository: busybox
+    tag: "1.36"
+    pullPolicy: IfNotPresent
+  persistence:
+    # true asks for a PersistentVolumeClaim; false uses emptyDir, which a bare cluster can run
+    enabled: false
+  size: 1Gi
+
+# The requirements the gate checks. A *Ref entry points at another value in this file, so a
+# path or a port is written once and referenced, never copied.
 requirements:
   - id: health-endpoint
     kind: probe
-    path: /healthz
+    pathRef: app.probePath
   - id: metrics-endpoint
     kind: containerPort
-    port: 9090
+    portRef: app.ports.metrics
+    when: app.metrics.enabled
   - id: datastore
     kind: dependency
     chart: datastore
-
-# IfNotPresent so a plain cluster with the image already loaded does not try to pull.
-# Override with --set image.repository=<local image name> if nginx:latest is not there.
-image:
-  repository: nginx
-  tag: latest
-  pullPolicy: IfNotPresent
-
-# Turning this off removes the metrics port from the rendered objects, which is how
-# the failing run in the README is produced.
-metrics:
-  enabled: true
-
-datastore:
-  persistence:
-    # false uses emptyDir, for a cluster with no StorageClass to bind a PVC
-    enabled: true
 
 hook:
   # the PostSync hook Job in templates/hook.yaml is unverified; off by default
