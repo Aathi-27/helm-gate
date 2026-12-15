@@ -33,6 +33,7 @@ spec:
             httpGet:
               path: {{ .Values.app.probePath }}
               port: http
+{{- if .Values.app.service.enabled }}
 ---
 apiVersion: v1
 kind: Service
@@ -52,3 +53,4 @@ spec:
       port: {{ .Values.app.ports.metrics }}
       targetPort: metrics
     {{- end }}
+{{- end }}
