@@ -1,0 +1,25 @@
+# An Argo CD Application that points at this repo's chart. Manual sync on purpose:
+# nothing is applied to the cluster until a person clicks Sync (or runs the argocd CLI).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: helm-gate
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/Aathi-27/helm-gate
+    targetRevision: main
+    path: .
+    helm:
+      releaseName: helm-gate
+      values: |
+        datastore:
+          persistence:
+            enabled: false
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: helm-gate-demo
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true
