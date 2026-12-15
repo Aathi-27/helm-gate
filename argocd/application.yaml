@@ -1,5 +1,5 @@
-# An Argo CD Application that points at this repo's chart. Manual sync on purpose:
-# nothing is applied to the cluster until a person clicks Sync (or runs the argocd CLI).
+# Path B: Argo CD renders the same chart from the same Git, with the same values.yaml.
+# Manual sync on purpose: nothing is applied until a person clicks Sync.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
@@ -13,10 +13,6 @@ spec:
     path: .
     helm:
       releaseName: helm-gate
-      values: |
-        datastore:
-          persistence:
-            enabled: false
   destination:
     server: https://kubernetes.default.svc
     namespace: helm-gate-demo
