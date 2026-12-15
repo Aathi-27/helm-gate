@@ -33,6 +33,11 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["sleep", "infinity"]
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "test -d /data && touch /data/.ready && test -f /data/.ready"]
+            initialDelaySeconds: 2
+            periodSeconds: 5
           volumeMounts:
             - name: data
               mountPath: /data
