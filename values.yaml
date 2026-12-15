@@ -1,0 +1,24 @@
+# The requirements block is the whole point of this repo: the app declares what it
+# needs to be considered ready, and the checker reads it from the rendered chart.
+requirements:
+  - id: health-endpoint
+    kind: probe
+    path: /healthz
+    required: true
+  - id: metrics-endpoint
+    kind: containerPort
+    port: 9090
+    required: true
+  - id: datastore
+    kind: dependency
+    chart: datastore
+    required: true
+
+image:
+  repository: nginx
+  tag: "1.27-alpine"
+
+# Turning this off removes the metrics port from the rendered objects, which is how
+# the failing run in the README is produced.
+metrics:
+  enabled: true
