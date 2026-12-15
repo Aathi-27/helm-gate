@@ -12,6 +12,9 @@ app:
     enabled: true
     port: 80
   probePath: /healthz
+  probe:
+    initialDelaySeconds: 2
+    periodSeconds: 5
   metrics:
     # false removes the metrics port and Service, which is how the failing run is produced
     enabled: true
@@ -20,8 +23,9 @@ app:
 
 datastore:
   image:
-    repository: busybox
-    tag: "1.36"
+    # the same image the app already needs, so a node that has it needs no pull
+    repository: nginx
+    tag: latest
     pullPolicy: IfNotPresent
   persistence:
     # true asks for a PersistentVolumeClaim; false uses emptyDir, which a bare cluster can run
