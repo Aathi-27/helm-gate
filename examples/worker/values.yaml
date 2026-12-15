@@ -1,0 +1,11 @@
+# Different ids, different paths, different ports, no dependency at all.
+requirements:
+  - id: ready-endpoint
+    kind: probe
+    path: /ready
+  - id: admin-port
+    kind: containerPort
+    port: 8081
+  - id: cache-volume
+    kind: volumeClaim
+    name: cache
