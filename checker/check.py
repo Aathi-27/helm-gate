@@ -56,7 +56,12 @@ data:
 
 
 def helm_binary():
-    for candidate in (os.environ.get("HELM"), "helm", "/usr/local/bin/helm"):
+    """helm from $HELM, else from PATH.
+
+    No guessed install locations: a binary the checker found by guessing is one the person running
+    it cannot see, and it hides the case where helm really is missing.
+    """
+    for candidate in (os.environ.get("HELM"), "helm"):
         if candidate and shutil.which(candidate):
             return candidate
     return None
@@ -431,7 +436,8 @@ def main():
     helm = helm_binary()
     if not helm:
         print("verdict: INDETERMINATE (nothing was checked: helm is not on PATH)")
-        print("  HELM_UNAVAILABLE  no requirement was evaluated, so this is not a failure of the chart")
+        print("  HELM_UNAVAILABLE  helm is not on PATH and $HELM is unset, so no requirement was evaluated")
+        print("                    this is not a failure of the chart; set HELM to the helm binary's path")
         return EXIT_INDETERMINATE
 
     completed = render(helm, args.chart, args.sets)
