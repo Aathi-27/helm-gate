@@ -202,3 +202,44 @@ or before Argo CD is installed.
 No prune, on purpose. With `prune: false`, an object removed from Git stays in the cluster until a
 person deletes it. On a single shared VM that is the safe side of the trade: prune is the setting that
 can delete a namespace mid-demo.
+
+## The gate after the sync
+
+`templates/postsync-gate.yaml` adds a PostSync hook Job. Argo CD runs it once the release is healthy,
+against the live objects in the namespace, not against rendered YAML. If a requirement is unsatisfied
+the Job exits non-zero, the hook fails, and the sync fails: a deploy that does not meet its own
+requirements cannot land quietly.
+
+```sh
+kubectl -n helm-gate-demo logs job/helm-gate-gate   # the same per-requirement lines as the PR gate
+```
+
+- Same rules, same file. The Job runs `checker/check.py --live --namespace <ns>`, which reads the live
+  objects with `kubectl get -o json` and feeds them to the same `derive()` the PR gate uses. The code is
+  shipped into the cluster from the chart itself (`.Files.Get "checker/check.py"`), so there is no second
+  copy to drift.
+- Least privilege. Its own ServiceAccount, a Role and a RoleBinding in the release namespace only: get
+  and list on deployments, statefulsets, daemonsets, services, persistentvolumeclaims, configmaps, pods
+  and jobs. Nothing cluster-wide.
+- No model. The hook path contains no model call, no import of `discovery/`, and the check says so in its
+  own output: "no model was consulted at any point in this check".
+- `hook-delete-policy: BeforeHookCreation` plus `ttlSecondsAfterFinished`, so the Jobs do not pile up.
+
+### Where PR-time and post-deploy can legitimately differ
+
+- **Declared requirements are not evaluated live.** They live in the chart's `values.yaml`, not in the
+  cluster, so the hook reports derived requirements only and says so. A declared requirement is checked
+  at PR time, where the values are readable.
+- **Live state has fields rendered output does not.** A Deployment in the cluster carries `status`,
+  `resourceVersion`, defaulted fields and injected sidecars; the checker drops `status` and reads only the
+  fields the rules use. The one place this can bite: a defaulted field can make a rule pass live that
+  would have failed at PR time, for example a Service whose `targetPort` the API server defaulted.
+- **The hook sees the cluster, the PR sees the file.** If someone edits a live object by hand, the hook
+  fails and the sync fails, which is the point; the PR gate cannot see that at all.
+
+Verified here without a cluster: the Job, ServiceAccount, Role, RoleBinding and the embedded checker
+render correctly with `helm template`; live mode passes on a consistent set of objects; live mode fails
+when a Service is missing (`MISS derived/web/port-8080-reachable`); live mode refuses with exit 2 when no
+namespace is given; and `tests/test_live.py` covers all of those. Reviewed but not run: the hook has
+never executed in a cluster, so the image pull, the kubectl download, the proxy and the RBAC have not
+been exercised for real.

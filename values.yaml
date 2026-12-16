@@ -49,3 +49,13 @@ requirements:
 hook:
   # the PostSync hook Job in templates/hook.yaml is unverified; off by default
   enabled: false
+
+postSyncGate:
+  # the PostSync Job that re-checks the live objects after Argo CD syncs
+  enabled: true
+  image:
+    repository: python
+    tag: "3.12-slim"
+    pullPolicy: IfNotPresent
+  kubectlVersion: v1.31.3
+  hookDeletePolicy: BeforeHookCreation
