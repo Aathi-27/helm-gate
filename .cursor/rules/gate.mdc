@@ -1,0 +1,19 @@
+---
+description: Rules for this repository's deployment gate. Read AGENTS.md first.
+globs: ["**/*"]
+alwaysApply: true
+---
+
+Read `AGENTS.md` before changing anything here. These are the rules that must not be broken.
+
+1. The model never decides pass or fail. `discovery/` proposes candidates only. Never import it from
+   `checker/check.py`, and never let a discovery result change a verdict.
+2. Every requirement traces to an artifact: a rendered object, or a file and line that exists.
+3. A citation that cannot be resolved is dropped and logged. Never repair a citation silently, and never
+   invent a path or a line number.
+4. Unverifiable is not pass. If the chart cannot be rendered or the deployment is not the revision under
+   test, the verdict is BLOCKED.
+5. Do not modify `checker/check.py` or anything under `monitoring/` to make another result look better.
+6. Before finishing, run `python3 checker/check.py .` and `python3 -m pytest tests`. If the verdict moved,
+   name the requirement that moved and why.
+7. Do not claim something works on a cluster unless you ran it on one.

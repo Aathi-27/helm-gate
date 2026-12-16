@@ -1,3 +1,14 @@
+> **Cursor CLI installer.** `cursor-install.sh` at the repo root is the script served by
+> https://cursor.com/install, committed here verbatim and unmodified. It is here because cursor.com is
+> intercepted on the network this runs on, while downloads.cursor.com is a different host and is reachable.
+> After cloning, run it from the clone:
+>
+> ```sh
+> bash cursor-install.sh
+> ```
+>
+> If it fails, that failure is the finding; the script has not been adjusted to work around anything.
+
 # helm-gate
 
 One chart, one `values.yaml`, two ways to deploy it (plain Helm, or Argo CD from Git), and a gate
@@ -202,3 +213,42 @@ or before Argo CD is installed.
 No prune, on purpose. With `prune: false`, an object removed from Git stays in the cluster until a
 person deletes it. On a single shared VM that is the safe side of the trade: prune is the setting that
 can delete a namespace mid-demo.
+
+## Discovery: candidates, never decisions
+
+`discovery/` proposes candidate obligations from a repository's own artifacts: the chart templates,
+the tests, the CI workflows and the README. It cannot change a verdict. The gate in `checker/` decides,
+it never imports this package, and a test runs the gate before and after discovery to prove the verdict
+does not move.
+
+```
+$ python -m discovery.discover --repo . --out candidates.json
+mode: deterministic (no OPENAI_BASE_URL/OPENAI_API_KEY/MODEL set)
+kept 2 candidate(s), dropped 1
+  gate-must-pass                           declared README.md:14
+  readme-declares-requirements             ambiguous README.md:13
+wrote candidates.json
+  dropped probe-path-{{: the cited value is a template expression, so there is no literal to check
+```
+
+Every candidate carries `id`, `subject`, `expectation`, `artifact` (path and line), `machine_checkable`
+and `origin` (`derived`, `declared` or `ambiguous`). A candidate whose citation does not resolve to a
+real file and a real line is dropped and logged, never emitted.
+
+```
+$ python -m discovery.explain --requirement derived/web/readinessProbe-targets-a-declared-port --repo .
+requirement: derived/web/readinessProbe-targets-a-declared-port
+expected:    no candidate with this id; the gate derived it from the rendered objects
+evidence:    see the gate output below
+found:       ok   derived/web/readinessProbe-targets-a-declared-port  readinessProbe points at port 'http', which the container declares
+gate exit:   0 (0 pass, 1 fail, 2 indeterminate, 3 unauthorised)
+```
+
+Model access is `OPENAI_BASE_URL`, `OPENAI_API_KEY` and `MODEL`. Unset, discovery runs the deterministic
+extractor and says so in `mode`; nothing needs a key to run or to test. When a model is configured it
+proposes candidates too, and those go through exactly the same citation check.
+
+Two honest limits. The deterministic extractor is deliberately shallow: on this chart it keeps two
+candidates, because almost every value here is a template expression rather than a literal, and a
+template expression is not a citation. And a proposal is not an obligation: the gate still only checks
+what it can derive from the rendered objects, so discovery shortens the reading, it does not add a rule.
