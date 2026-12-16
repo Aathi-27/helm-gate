@@ -202,3 +202,54 @@ or before Argo CD is installed.
 No prune, on purpose. With `prune: false`, an object removed from Git stays in the cluster until a
 person deletes it. On a single shared VM that is the safe side of the trade: prune is the setting that
 can delete a namespace mid-demo.
+
+## The observe layer is derived too
+
+The chart's metrics declaration is the only thing that makes the observability rules exist. Six more
+derived rules, all in `derive_observability()` in `checker/check.py`, and all of them disappear the
+moment `app.metrics.enabled=false`:
+
+| derived id | fires when |
+| --- | --- |
+| `derived/metrics-endpoint/is-scraped` | the chart declares a metrics endpoint and no scrape job in `monitoring/` discovers pods by the annotation the chart sets |
+| `derived/scrape/series-have-a-store` | Prometheus has no `remote_write`, or its host is not a Service declared in `monitoring/` |
+| `derived/store/is-queryable-by-the-dashboard-tool` | no Grafana datasource points at the same store Prometheus writes to |
+| `derived/store/retention-is-declared` | the store's own manifest passes no retention period, so history length is nobody's decision |
+| `derived/alert-rules/declared-rules-are-loaded` | the chart declares alert rules and Prometheus has no `rule_files` path, or `scripts/` has no collector |
+| `derived/dashboard/reads-a-declared-datasource` | no dashboard in `monitoring/` binds its panels to a datasource declared in `monitoring/` |
+
+Every manifest in `monitoring/` exists because one of those rules names it:
+
+| file | the rule that demands it |
+| --- | --- |
+| `monitoring/prometheus.yaml` | is-scraped, series-have-a-store |
+| `monitoring/victoriametrics.yaml` | series-have-a-store, retention-is-declared |
+| `monitoring/grafana.yaml` | is-queryable-by-the-dashboard-tool |
+| `monitoring/dashboards/shop.json` | reads-a-declared-datasource |
+| `monitoring/blackbox.yaml` | the latency and success panels need a prober, not a guess |
+| `monitoring/kube-state-metrics.yaml` | the readiness panel needs pod state as a number |
+| `monitoring/alertmanager.yaml` | the chart's alert rules need something to route them |
+| `scripts/sync-rules.sh` | declared-rules-are-loaded |
+
+Runs, from this tree:
+
+```
+$ python3 checker/check.py .
+verdict: PASS
+  ... 17 requirement(s): 13 derived from the rendered objects, 4 declared, 0 unsatisfied
+
+$ python3 checker/check.py . --set app.metrics.enabled=false
+verdict: FAIL
+  ...  9 requirement(s): 5 derived from the rendered objects, 4 declared, 1 unsatisfied
+       (the six observe rules are gone: the declaration that demanded them is gone)
+
+$ python3 checker/check.py . --platform /nonexistent
+verdict: FAIL
+  ... 17 requirement(s): 13 derived, 4 declared, 6 unsatisfied
+```
+
+What is declared here and not derived, said out loud by the gate itself: which metrics the dashboard
+panels query. The gate checks that the dashboard binds to a datasource that exists; it cannot know
+whether `nginx_http_requests_total` is the right thing to plot.
+
+Nothing in `monitoring/` has been applied to a cluster. It is reviewed and render-checked, not run.
