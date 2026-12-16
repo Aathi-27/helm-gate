@@ -1,3 +1,14 @@
+> **Cursor CLI installer.** `cursor-install.sh` at the repo root is the script served by
+> https://cursor.com/install, committed here verbatim and unmodified. It is here because cursor.com is
+> intercepted on the network this runs on, while downloads.cursor.com is a different host and is reachable.
+> After cloning, run it from the clone:
+>
+> ```sh
+> bash cursor-install.sh
+> ```
+>
+> If it fails, that failure is the finding; the script has not been adjusted to work around anything.
+
 # helm-gate
 
 One chart, one `values.yaml`, two ways to deploy it (plain Helm, or Argo CD from Git), and a gate
