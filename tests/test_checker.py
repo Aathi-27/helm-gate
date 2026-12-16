@@ -24,6 +24,7 @@ import sys
 import tempfile
 import unittest
 from string import Template
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHECK = os.path.join(ROOT, "checker", "check.py")
@@ -135,6 +136,30 @@ class ExitCodes(unittest.TestCase):
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertNotIn("verdict: PASS", result.stdout)
         self.assertNotIn("verdict: FAIL", result.stdout)
+
+
+class HelmResolution(unittest.TestCase):
+    def test_helm_is_taken_from_env_or_path_and_nowhere_else(self):
+        # a guessed absolute path (e.g. /usr/local/bin/helm) would make "helm is missing"
+        # impossible to produce on a runner that happens to have helm installed there
+        with mock.patch.dict(os.environ, {"PATH": "/nonexistent", "HELM": ""}, clear=False), \
+                mock.patch.object(check.shutil, "which", return_value=None) as which:
+            self.assertIsNone(check.helm_binary())
+        candidates = [call.args[0] for call in which.call_args_list]
+        self.assertNotIn("/usr/local/bin/helm", candidates, candidates)
+        self.assertTrue(all(not os.path.isabs(c) for c in candidates), candidates)
+
+    def test_a_helm_on_path_is_used(self):
+        tmp = tempfile.mkdtemp(prefix="gate-test-helm-")
+        try:
+            fake = os.path.join(tmp, "helm")
+            with open(fake, "w", encoding="utf-8") as handle:
+                handle.write("#!/bin/sh\nexit 1\n")
+            os.chmod(fake, 0o755)
+            with mock.patch.dict(os.environ, {"PATH": tmp, "HELM": ""}, clear=False):
+                self.assertEqual(check.helm_binary(), "helm")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 class OneConfigurationSource(unittest.TestCase):
