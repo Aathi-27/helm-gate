@@ -58,30 +58,70 @@ exactly the chart and `values.yaml` that Path A used. There is no second copy of
 ## The gate
 
 ```sh
-python3 checker/check.py .                                # PASS, exit 0
-python3 checker/check.py . --set app.metrics.enabled=false # FAIL, exit 1, "no container exposes port 9090"
-python3 checker/check.py examples/worker                   # PASS, a different app, zero code change
+python3 checker/check.py .                                  # PASS, exit 0
+python3 checker/check.py . --set app.service.enabled=false   # FAIL, exit 1: two ports unreachable
+python3 checker/check.py . --set app.metrics.enabled=false   # PASS: the metrics requirement does not apply
+python3 checker/check.py examples/worker                     # PASS, a different app, zero code change
 ```
 
 ```
 $ python3 checker/check.py .
-verdict: PASS
-  ok   health-endpoint              readinessProbe on web serves /healthz
-  ok   metrics-endpoint             container web exposes 9090
-  ok   datastore                    dependency datastore is present in the rendered output
-  ok   datastore/datastore-data-volume container datastore mounts data at /data
-  4 requirement(s), 0 unsatisfied
+verdict: PASS (10 requirement(s), none violated)
+  ok   derived/Deployment/release-web/web/port-8080-reachable    port 8080 is reachable through a Service
+       source: derived
+  ok   health-endpoint                                           readinessProbe on web serves /healthz
+       source: declared
+  ok   datastore                                                 dependency datastore is in the rendered output (1 object(s), e.g. release-datastore)
+       source: declared
+  10 requirement(s): 6 derived from the rendered objects, 4 declared, 0 unsatisfied, 0 not applicable
 ```
 
-Exit codes: 0 PASS, 1 FAIL, 2 INDETERMINATE (the chart could not be rendered, or helm is missing).
+Exit codes, one meaning each, and the first line of output says in words which happened:
+
+| code | verdict | meaning |
+| --- | --- | --- |
+| 0 | `PASS` | every requirement held |
+| 1 | `FAIL` | a requirement was violated, and nothing else went wrong |
+| 2 | `INDETERMINATE` | nothing was checked: helm is missing, the chart did not render, or the effective values could not be read. Not a verdict on the chart. |
+| 3 | `ERROR` | the checker itself failed or was called wrongly. Not a verdict on the chart. |
+
+A violated requirement therefore never shares an exit code with an inability to check, and a broken
+checker cannot be mistaken for a failing chart. CI treats 1 as "fix the chart" and 2 and 3 as "fix the
+run", and says so in the log.
+
 Supported kinds today: `probe`, `containerPort`, `volumeClaim`, `volumeMount`, `dependency`. An
 unknown kind is reported, never silently passed.
+
+Declared requirements are evaluated against the values helm actually rendered with, `--set` included,
+so both halves of the report describe one configuration. The metrics run above is the case that used to
+be wrong: the declared requirement reads `app.metrics.enabled`, `--set` turned metrics off, but the
+declared half was reading `values.yaml` where it was still on, so the gate reported a missing metrics
+port that the chart had been asked to remove. With one configuration source that requirement is
+reported as `not applicable` and the run passes.
+
+### The checker's own tests
+
+```sh
+python3 -m unittest discover -s tests -v     # 12 tests, needs helm on PATH
+```
+
+Each defect found in review has a test that fails without its fix. The small charts they need are
+written into a temporary directory at test time, so the repository carries no fixture charts:
+
+- exit codes: a violation is 1, missing helm is 2, an unrenderable chart is 2, bad arguments are 3,
+  and each one says in words which happened
+- one configuration source: a chart whose declared requirement reads a value the template does not
+  use, so `--set` moves the requirement and not the render; reading `values.yaml` instead of the
+  rendered values shows up as the wrong verdict. Plus the metrics-off run, which must not fail
+- no silent replacement: `merge()` keeps the derived verdict on an id clash, and a dependency chart
+  that is unpacked in `charts/` but renders nothing must be reported as violated
+- unique ids: two Deployments that both have a container named `web` keep separate ids
 
 ## Verified and not verified
 
 Verified here, on a fresh clone of this repo, with Helm 3.16.3: the chart renders, both paths read the
-same values, the gate passes on the chart, fails when a declared requirement stops being met, and
-passes on a second unrelated chart with no code change.
+same values, the gate passes on the chart, fails when a derived requirement stops being met, and
+passes on a second unrelated chart with no code change. The checker's 12 tests pass here.
 
 Not verified, because there is no cluster here: no `helm install` has been run, no Argo CD sync has
 been performed, no pod has been seen Running. The two command blocks above are the steps, not a
@@ -102,37 +142,45 @@ every workload:
   env var of the form `host:port` must point at a Service that exposes that port
 - the image must be pinned (advisory, not a failure)
 
-A chart may still declare requirements in `values.yaml`. Those are an override or an addition on top of
-the derived set, never the source of truth, and every line of the report says where the requirement came
-from: `derived`, `declared`, or `derived+declared (declared overrides)`.
+A chart may still declare requirements in `values.yaml`. Those are an addition on top of the derived
+set, never the source of truth, and every line of the report says where the requirement came from:
+`derived` or `declared`. A declared requirement cannot stand in for a derived one: if it reuses a
+derived id, the derived verdict is kept and the clash is reported as a violated requirement
+(`declared-id-collision/...`), so a chart cannot turn a failing derived check into a passing declared one.
+
+Every derived id names the workload it belongs to, `derived/<kind>/<workload>/<container>/<rule>`, so
+two workloads that both run a container called `web` produce two different ids instead of one silently
+overwriting the other.
 
 ```
 $ python3 checker/check.py .
-verdict: PASS
-  ok   derived/web/readinessProbe-targets-a-declared-port       readinessProbe points at port 'http', ...
-  ok   derived/web/port-8080-reachable                          port 8080 is reachable through a Service
-  ok   derived/service-release-web/selector-matches-a-pod       Service selector matches a pod template
-  ok   health-endpoint                                          readinessProbe on web serves /healthz
+verdict: PASS (10 requirement(s), none violated)
+  ok   derived/Deployment/release-web/web/readinessProbe-targets-a-declared-port   readinessProbe points at port 'http', ...
+  ok   derived/Deployment/release-web/web/port-8080-reachable                      port 8080 is reachable through a Service
+  ok   derived/Service/release-web/selector-matches-a-pod                          Service selector matches a pod template
+  ok   health-endpoint                                                             readinessProbe on web serves /healthz
        source: declared
-  9 requirement(s): 5 derived from the rendered objects, 4 declared, 0 unsatisfied
+  10 requirement(s): 6 derived from the rendered objects, 4 declared, 0 unsatisfied, 0 not applicable
 ```
 
 A failure that comes only from the derived set, with no declared requirement involved:
 
 ```
 $ python3 checker/check.py . --set app.service.enabled=false
-verdict: FAIL
-  MISS derived/web/port-8080-reachable    port 8080 is not reachable through any Service
-  MISS derived/web/port-9090-reachable    port 9090 is not reachable through any Service
-  8 requirement(s): 4 derived from the rendered objects, 4 declared, 2 unsatisfied
+verdict: FAIL (2 of 9 requirement(s) violated)
+  MISS derived/Deployment/release-web/web/port-8080-reachable   port 8080 is not reachable through any Service
+       source: derived
+  MISS derived/Deployment/release-web/web/port-9090-reachable   port 9090 is not reachable through any Service
+       source: derived
+  9 requirement(s): 5 derived from the rendered objects, 4 declared, 2 unsatisfied, 0 not applicable
 ```
 
 The same checker on the second chart, no edit to the checker and no requirement list to copy:
 
 ```
 $ python3 checker/check.py examples/worker
-verdict: PASS
-  7 requirement(s): 4 derived from the rendered objects, 3 declared, 0 unsatisfied
+verdict: PASS (7 requirement(s), none violated)
+  7 requirement(s): 4 derived from the rendered objects, 3 declared, 0 unsatisfied, 0 not applicable
 ```
 
 That run is why `examples/worker` has a Service it did not have before: the derived set found that its
