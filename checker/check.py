@@ -7,10 +7,25 @@ Two sources, never confused:
             reachable through a Service, selectors that must match a pod, mounts that must have a
             volume, env vars that must point at an object that exists. No list, no names, no ports
             typed anywhere in this file.
-  declared  a chart may still declare a requirement in its values.yaml. That is an override or an
-            addition on top of the derived set, and the report says so per requirement.
+  declared  a chart may still declare a requirement in its values.yaml. That is an addition on top
+            of the derived set, and the report says so per requirement. A declared requirement is
+            evaluated against the same effective values helm rendered with, including --set, so
+            both halves of the report describe one configuration. It can never replace a derived
+            requirement that has the same id.
 
-Verdicts: PASS (0), FAIL (1), INDETERMINATE (2, the chart could not be rendered).
+Every id names the workload it belongs to, so two workloads that both have a container called "web"
+produce two different ids instead of one silently overwriting the other.
+
+Exit codes, one meaning each:
+
+  0  PASS           every requirement held
+  1  FAIL           a requirement was violated, and nothing else went wrong
+  2  INDETERMINATE  nothing was checked: helm is missing, the chart did not render, or the effective
+                    values could not be read. This is not a verdict on the chart.
+  3  ERROR          the checker itself failed or was called wrongly. Also not a verdict on the chart.
+
+A requirement violation never shares a code with an inability to check, and the first line of output
+says in words which of the four happened.
 """
 
 import argparse
@@ -18,8 +33,26 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import traceback
 
 import yaml
+
+EXIT_PASS = 0
+EXIT_FAIL = 1
+EXIT_INDETERMINATE = 2
+EXIT_ERROR = 3
+
+# Rendered inside a throwaway copy of the chart, so helm itself coalesces values.yaml and --set.
+# What comes back is the configuration the derived half was actually rendered from.
+EFFECTIVE_VALUES_PROBE = """apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gate-effective-values
+data:
+  values.yaml: |
+{{ toYaml .Values | indent 4 }}
+"""
 
 
 def helm_binary():
@@ -48,6 +81,53 @@ def values_of(chart_dir):
         return yaml.safe_load(handle) or {}
 
 
+def effective_values(helm, chart, sets):
+    """The values helm used for this render: values.yaml plus every --set, coalesced by helm.
+
+    Returns (values, problem). values is None when they could not be read, and then nothing has
+    been checked, because the declared half would be reading a different configuration than the
+    rendered objects came from.
+    """
+    tmp = tempfile.mkdtemp(prefix="gate-values-")
+    try:
+        copy = os.path.join(tmp, "chart")
+        try:
+            shutil.copytree(chart, copy, symlinks=True,
+                            ignore=shutil.ignore_patterns(".git", "node_modules", ".venv", "__pycache__"))
+        except (OSError, shutil.Error) as exc:
+            return None, "the chart could not be copied for the values probe: %s" % exc
+        os.makedirs(os.path.join(copy, "templates"), exist_ok=True)
+        probe = os.path.join(copy, "templates", "zzz-gate-effective-values.yaml")
+        with open(probe, "w", encoding="utf-8") as handle:
+            handle.write(EFFECTIVE_VALUES_PROBE)
+        completed = render(helm, copy, sets)
+        if completed.returncode != 0:
+            return None, "the values probe did not render: %s" % (completed.stderr or "").strip().splitlines()[-1:]
+        for doc in objects(completed.stdout):
+            if (doc.get("metadata") or {}).get("name") == "gate-effective-values":
+                raw = (doc.get("data") or {}).get("values.yaml") or ""
+                try:
+                    return yaml.safe_load(raw) or {}, ""
+                except yaml.YAMLError as exc:
+                    return None, "the effective values are not valid YAML: %s" % exc
+        return None, "the values probe rendered nothing"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def deep_merge(base, over):
+    """Values on top of values, the way helm layers a subchart's section over its own defaults."""
+    if not isinstance(base, dict) or not isinstance(over, dict):
+        return over if over is not None else base
+    out = dict(base)
+    for key, value in over.items():
+        if key in out and isinstance(out[key], dict) and isinstance(value, dict):
+            out[key] = deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
 def lookup(values, dotted):
     node = values
     for part in str(dotted).split("."):
@@ -64,7 +144,7 @@ def resolve(req, values):
         if ref is not None:
             value = lookup(values, ref)
             if value is None:
-                out["_unresolved"] = "%s does not resolve in values.yaml" % ref
+                out["_unresolved"] = "%s does not resolve in the effective values" % ref
             else:
                 out[field] = value
     return out
@@ -72,6 +152,12 @@ def resolve(req, values):
 
 def pod_spec(doc):
     return ((doc.get("spec") or {}).get("template") or {}).get("spec") or {}
+
+
+def workload_key(doc):
+    """The workload an id belongs to. Kind and name together, because two Deployments can share a
+    container name and their requirements are not the same requirement."""
+    return "%s/%s" % (doc.get("kind"), (doc.get("metadata") or {}).get("name"))
 
 
 def all_containers(docs):
@@ -93,6 +179,8 @@ def derive(docs):
 
     for doc, container in all_containers(docs):
         name = container.get("name")
+        # every derived id carries kind and workload name, so it cannot collide across workloads
+        prefix = "derived/%s/%s" % (workload_key(doc), name)
         ports = container.get("ports") or []
         port_names = {p.get("name") for p in ports if p.get("name")}
         port_numbers = {p.get("containerPort") for p in ports}
@@ -103,7 +191,7 @@ def derive(docs):
             if target is None:
                 continue
             ok = target in port_names or target in port_numbers
-            out.append({"id": "derived/%s/%s-targets-a-declared-port" % (name, probe_kind), "ok": ok,
+            out.append({"id": "%s/%s-targets-a-declared-port" % (prefix, probe_kind), "ok": ok,
                         "source": "derived",
                         "detail": ("%s points at port %r, which the container declares" % (probe_kind, target))
                                   if ok else
@@ -117,7 +205,7 @@ def derive(docs):
                     target = sp.get("targetPort")
                     if target == pname or target == number or (target is None and sp.get("port") == number):
                         reachable = True
-            out.append({"id": "derived/%s/port-%s-reachable" % (name, number), "ok": reachable,
+            out.append({"id": "%s/port-%s-reachable" % (prefix, number), "ok": reachable,
                         "source": "derived",
                         "detail": ("port %s is reachable through a Service" % number) if reachable
                                   else ("port %s is not reachable through any Service" % number)})
@@ -126,12 +214,12 @@ def derive(docs):
         mounts = {m.get("name") for m in (container.get("volumeMounts") or [])}
         for mount in mounts:
             ok = mount in volumes
-            out.append({"id": "derived/%s/mount-%s-has-a-volume" % (name, mount), "ok": ok,
+            out.append({"id": "%s/mount-%s-has-a-volume" % (prefix, mount), "ok": ok,
                         "source": "derived",
                         "detail": ("volume %s is declared for mount %s" % (mount, mount)) if ok
                                   else ("mount %s has no matching volume" % mount)})
         for volume in volumes - mounts:
-            out.append({"id": "derived/%s/volume-%s-is-used" % (name, volume), "ok": True,
+            out.append({"id": "%s/volume-%s-is-used" % (prefix, volume), "ok": True,
                         "source": "derived", "advisory": True,
                         "detail": "volume %s is declared but never mounted (advisory)" % volume})
 
@@ -142,7 +230,7 @@ def derive(docs):
             if ref:
                 kind = "ConfigMap" if value_from.get("configMapKeyRef") else "Secret"
                 ok = (kind, ref.get("name")) in by_name
-                out.append({"id": "derived/%s/env-%s-object-exists" % (name, ekey), "ok": ok,
+                out.append({"id": "%s/env-%s-object-exists" % (prefix, ekey), "ok": ok,
                             "source": "derived",
                             "detail": ("%s %s exists" % (kind, ref.get("name"))) if ok
                                       else ("%s %s is referenced but not rendered" % (kind, ref.get("name")))})
@@ -152,19 +240,19 @@ def derive(docs):
                 if host in svc_names and port.isdigit():
                     ports = [p.get("port") for p in (svc_names[host].get("spec") or {}).get("ports") or []]
                     ok = int(port) in ports
-                    out.append({"id": "derived/%s/env-%s-service-port-exists" % (name, ekey), "ok": ok,
+                    out.append({"id": "%s/env-%s-service-port-exists" % (prefix, ekey), "ok": ok,
                                 "source": "derived",
                                 "detail": ("%s points at Service %s port %s, which exists" % (ekey, host, port)) if ok
                                           else ("%s points at Service %s port %s, which it does not expose" % (ekey, host, port))})
                 elif port.isdigit() and "." not in host:
-                    out.append({"id": "derived/%s/env-%s-service-exists" % (name, ekey), "ok": False,
+                    out.append({"id": "%s/env-%s-service-exists" % (prefix, ekey), "ok": False,
                                 "source": "derived",
                                 "detail": "%s points at %s:%s but no Service %s is rendered" % (ekey, host, port, host)})
 
         image = container.get("image") or ""
         tag = image.rsplit(":", 1)[1] if ":" in image.rsplit("/", 1)[-1] else ""
         pinned = bool(tag) and tag != "latest"
-        out.append({"id": "derived/%s/image-is-pinned" % name, "ok": pinned,
+        out.append({"id": "%s/image-is-pinned" % prefix, "ok": pinned,
                     "source": "derived", "advisory": True,
                     "detail": ("image %s is pinned" % image) if pinned
                               else ("image %r has no fixed tag, so two deploys can differ (advisory)" % image)})
@@ -178,7 +266,7 @@ def derive(docs):
             labels = ((doc.get("spec") or {}).get("template") or {}).get("metadata", {}).get("labels") or {}
             if all(labels.get(k) == v for k, v in selector.items()):
                 matched = True
-        out.append({"id": "derived/service-%s/selector-matches-a-pod" % (svc.get("metadata") or {}).get("name"),
+        out.append({"id": "derived/%s/selector-matches-a-pod" % workload_key(svc),
                     "ok": matched, "source": "derived",
                     "detail": "Service selector matches a pod template" if matched
                               else "Service selector matches no pod template, so it routes nowhere"})
@@ -240,16 +328,37 @@ def dependency_dirs(chart_dir):
     return found
 
 
-def declared(chart_dir, docs, prefix=""):
-    values = values_of(chart_dir)
+def rendered_by(name, docs):
+    """The objects in the rendered output that came from the dependency called name.
+
+    A directory in charts/ proves the chart was unpacked. Only these objects prove it was rendered.
+    """
+    found = []
+    for doc in docs:
+        meta = doc.get("metadata") or {}
+        labels = meta.get("labels") or {}
+        chart_label = str(labels.get("helm.sh/chart") or "")
+        app_label = str(labels.get("app") or labels.get("app.kubernetes.io/name") or "")
+        doc_name = str(meta.get("name") or "")
+        if (chart_label.rsplit("-", 1)[0] == name
+                or name in app_label
+                or doc_name == name
+                or doc_name.startswith(name + "-")
+                or doc_name.endswith("-" + name)):
+            found.append(doc)
+    return found
+
+
+def declared(chart_dir, docs, values, prefix=""):
+    """Declared requirements, evaluated against the effective values the chart was rendered with."""
     out = []
     for raw in values.get("requirements") or []:
         req = resolve(raw, values)
         rid = prefix + req.get("id", "unnamed")
         condition = req.get("when")
         if condition is not None and not lookup(values, condition):
-            out.append({"id": rid, "ok": True, "advisory": True, "source": "declared",
-                        "detail": "skipped: %s is false" % condition})
+            out.append({"id": rid, "ok": True, "advisory": True, "skipped": True, "source": "declared",
+                        "detail": "not applicable: %s is false in the effective values" % condition})
             continue
         if req.get("_unresolved"):
             out.append({"id": rid, "ok": False, "source": "declared", "detail": req["_unresolved"]})
@@ -261,11 +370,15 @@ def declared(chart_dir, docs, prefix=""):
                 out.append({"id": rid, "ok": False, "source": "declared",
                             "detail": "declared dependency %s is not present in charts/" % name})
                 continue
-            dep_docs = [d for d in docs if name in str(((d.get("metadata") or {}).get("labels") or {}).get("app", ""))
-                        or name in str((d.get("metadata") or {}).get("name", ""))]
-            out.append({"id": rid, "ok": True, "source": "declared",
-                        "detail": "dependency %s is present in the rendered output" % name})
-            out.extend(declared(dep_dir, dep_docs, prefix=rid + "/"))
+            dep_docs = rendered_by(name, docs)
+            out.append({"id": rid, "ok": bool(dep_docs), "source": "declared",
+                        "detail": ("dependency %s is in the rendered output (%d object(s), e.g. %s)"
+                                   % (name, len(dep_docs), (dep_docs[0].get("metadata") or {}).get("name")))
+                                  if dep_docs else
+                                  ("dependency %s is unpacked in charts/ but nothing from it is in the rendered output"
+                                   % name)})
+            dep_values = deep_merge(values_of(dep_dir), values.get(name) or {})
+            out.extend(declared(dep_dir, dep_docs, dep_values, prefix=rid + "/"))
             continue
         checker = KINDS.get(req.get("kind"))
         if not checker:
@@ -278,16 +391,38 @@ def declared(chart_dir, docs, prefix=""):
 
 
 def merge(derived, decl):
-    by_id = {d["id"]: d for d in derived}
+    """One list of requirements. A declared requirement adds to the derived set.
+
+    It never stands in for a derived requirement with the same id: the derived verdict is kept as
+    it was and the clash is reported as a violated requirement, because a chart that reuses an id
+    would otherwise be able to turn a failing derived check into a passing declared one.
+    """
+    out = list(derived)
+    taken = {d["id"]: d for d in derived}
     for item in decl:
-        if item["id"] in by_id:
-            item = dict(item, source="derived+declared (declared overrides)")
-        by_id[item["id"]] = item
-    return list(by_id.values())
+        clash = taken.get(item["id"])
+        if clash is None:
+            out.append(item)
+            continue
+        out.append({"id": "declared-id-collision/%s" % item["id"], "ok": False, "source": "declared",
+                    "detail": "a declared requirement reuses the id of a derived one; the derived verdict (%s) stands"
+                              % ("ok" if clash["ok"] else "MISS")})
+        out.append(dict(item, id="%s/declared" % item["id"], advisory=True,
+                        detail="advisory, the derived requirement owns this id: " + item["detail"]))
+    return out
+
+
+class Parser(argparse.ArgumentParser):
+    """Bad arguments are a checker error, not an INDETERMINATE verdict, and never exit 2."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print("verdict: ERROR (the checker was called wrongly: %s)" % message)
+        raise SystemExit(EXIT_ERROR)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Derive and check a chart's requirements against its rendered objects.")
+    parser = Parser(description="Derive and check a chart's requirements against its rendered objects.")
     parser.add_argument("chart", nargs="?", default=".", help="chart directory")
     parser.add_argument("--set", dest="sets", action="append", default=[], help="helm --set, repeatable")
     parser.add_argument("--advisory", action="store_true", help="show advisory findings too")
@@ -295,35 +430,55 @@ def main():
 
     helm = helm_binary()
     if not helm:
-        print("verdict: INDETERMINATE")
-        print("  HELM_UNAVAILABLE  helm is not on PATH, so nothing can be rendered")
-        return 2
+        print("verdict: INDETERMINATE (nothing was checked: helm is not on PATH)")
+        print("  HELM_UNAVAILABLE  no requirement was evaluated, so this is not a failure of the chart")
+        return EXIT_INDETERMINATE
 
     completed = render(helm, args.chart, args.sets)
     if completed.returncode != 0:
-        print("verdict: INDETERMINATE")
-        print("  RENDER_FAILED  helm template exited %d" % completed.returncode)
+        print("verdict: INDETERMINATE (nothing was checked: the chart did not render)")
+        print("  RENDER_FAILED  helm template exited %d, so this is not a failure of the chart" % completed.returncode)
         for line in (completed.stderr or "").strip().splitlines()[-5:]:
             print("    " + line)
-        return 2
+        return EXIT_INDETERMINATE
+
+    values, problem = effective_values(helm, args.chart, args.sets)
+    if values is None:
+        print("verdict: INDETERMINATE (nothing was checked: the effective values could not be read)")
+        print("  VALUES_UNREADABLE  %s" % problem)
+        print("  the declared half would otherwise be checked against a different configuration than was rendered")
+        return EXIT_INDETERMINATE
 
     docs = objects(completed.stdout)
-    results = merge(derive(docs), declared(args.chart, docs))
+    results = merge(derive(docs), declared(args.chart, docs, values))
     hard = [r for r in results if not r.get("advisory")]
     failed = [r for r in hard if not r["ok"]]
+    skipped = [r for r in results if r.get("skipped")]
 
-    print("verdict: %s" % ("FAIL" if failed else "PASS"))
+    if failed:
+        print("verdict: FAIL (%d of %d requirement(s) violated)" % (len(failed), len(hard)))
+    else:
+        print("verdict: PASS (%d requirement(s), none violated)" % len(hard))
+    width = max([len(r["id"]) for r in hard] + [32]) + 2
     for r in hard:
-        print("  %-4s %-56s %s" % ("ok" if r["ok"] else "MISS", r["id"], r["detail"]))
+        print("  %-4s %-*s %s" % ("ok" if r["ok"] else "MISS", width, r["id"], r["detail"]))
         print("       source: %s" % r["source"])
     if args.advisory:
         for r in [x for x in results if x.get("advisory")]:
-            print("  adv  %-56s %s" % (r["id"], r["detail"]))
+            print("  adv  %-*s %s" % (width, r["id"], r["detail"]))
     derived_n = len([r for r in hard if r["source"].startswith("derived")])
-    print("  %d requirement(s): %d derived from the rendered objects, %d declared, %d unsatisfied"
-          % (len(hard), derived_n, len(hard) - derived_n, len(failed)))
-    return 1 if failed else 0
+    print("  %d requirement(s): %d derived from the rendered objects, %d declared, %d unsatisfied, %d not applicable"
+          % (len(hard), derived_n, len(hard) - derived_n, len(failed), len(skipped)))
+    return EXIT_FAIL if failed else EXIT_PASS
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except BaseException:
+        print("verdict: ERROR (the checker failed before reaching a verdict; this is a bug in the checker, "
+              "not a failure of the chart)")
+        traceback.print_exc()
+        sys.exit(EXIT_ERROR)
