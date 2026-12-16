@@ -14,6 +14,7 @@ Verdicts: PASS (0), FAIL (1), INDETERMINATE (2, the chart could not be rendered)
 """
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -286,12 +287,87 @@ def merge(derived, decl):
     return list(by_id.values())
 
 
+# ---------------------------------------------------------------- live mode (the PostSync gate)
+
+def live_objects(namespace, kubectl="kubectl", release=None):
+    """Read the live objects from the cluster and return them in the same shape helm template gives.
+
+    The rules are the same derive() rules as the PR gate, run over what the cluster actually has,
+    so a requirement that holds in rendered YAML and not in the cluster is caught here.
+    """
+    kinds = "deployments,statefulsets,daemonsets,services,persistentvolumeclaims,configmaps,jobs"
+    completed = subprocess.run(
+        [kubectl, "-n", namespace, "get", kinds, "-o", "json"],
+        capture_output=True, text=True,
+    )
+    if completed.returncode != 0:
+        return None, (completed.stderr or "").strip() or "kubectl failed"
+    try:
+        payload = json.loads(completed.stdout)
+    except Exception as exc:
+        return None, "could not read kubectl output: %s" % exc
+
+    docs = []
+    for item in payload.get("items") or []:
+        if release and release not in str((item.get("metadata") or {}).get("labels") or {}) \
+                and release not in str((item.get("metadata") or {}).get("name", "")):
+            continue
+        item.pop("status", None)
+        docs.append(item)
+    return docs, None
+
+
+def objects_from_file(path):
+    with open(path, encoding="utf-8") as handle:
+        payload = json.load(handle)
+    items = payload.get("items") if isinstance(payload, dict) else payload
+    docs = []
+    for item in items or []:
+        if isinstance(item, dict):
+            item = dict(item)
+            item.pop("status", None)
+            docs.append(item)
+    return docs
+
+
+def live_report(docs, namespace, reasons_only=False):
+    results = [r for r in derive(docs) if not r.get("advisory")]
+    failed = [r for r in results if not r["ok"]]
+    print("verdict: %s" % ("FAIL" if failed else "PASS"))
+    for r in results:
+        print("  %-4s %-56s %s" % ("ok" if r["ok"] else "MISS", r["id"], r["detail"]))
+    print("  %d requirement(s) checked against the live objects in %s, %d unsatisfied"
+          % (len(results), namespace, len(failed)))
+    print("  declared requirements are not evaluated here: they live in the chart's values, not in the cluster")
+    print("  no model was consulted at any point in this check")
+    return 1 if failed else 0
+
+
 def main():
     parser = argparse.ArgumentParser(description="Derive and check a chart's requirements against its rendered objects.")
     parser.add_argument("chart", nargs="?", default=".", help="chart directory")
     parser.add_argument("--set", dest="sets", action="append", default=[], help="helm --set, repeatable")
     parser.add_argument("--advisory", action="store_true", help="show advisory findings too")
+    parser.add_argument("--live", action="store_true", help="check the live objects in a namespace instead of rendering")
+    parser.add_argument("--namespace", default="", help="namespace for --live")
+    parser.add_argument("--release", default="", help="only objects whose name or labels mention this release")
+    parser.add_argument("--live-from", default="", help="read live objects from a saved kubectl JSON file instead")
     args = parser.parse_args()
+
+    if args.live or args.live_from:
+        if args.live_from:
+            docs = objects_from_file(args.live_from)
+            return live_report(docs, args.namespace or "(file)")
+        if not args.namespace:
+            print("verdict: INDETERMINATE")
+            print("  NAMESPACE_MISSING  --live needs --namespace")
+            return 2
+        docs, error = live_objects(args.namespace, release=args.release or None)
+        if docs is None:
+            print("verdict: INDETERMINATE")
+            print("  CLUSTER_UNREADABLE  %s" % error)
+            return 2
+        return live_report(docs, args.namespace)
 
     helm = helm_binary()
     if not helm:
