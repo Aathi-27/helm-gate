@@ -1,0 +1,46 @@
+{
+  "uid": "helm-gate-shop",
+  "title": "helm-gate shop",
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "time": {"from": "now-15m", "to": "now"},
+  "panels": [
+    {
+      "id": 1, "type": "timeseries", "title": "Request rate (nginx requests/s)",
+      "datasource": {"type": "prometheus", "uid": "VictoriaMetrics"},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "targets": [{"refId": "A", "expr": "sum(rate(nginx_http_requests_total{namespace=\"helm-gate-demo\"}[2m]))", "legendFormat": "requests/s"}]
+    },
+    {
+      "id": 2, "type": "timeseries", "title": "Health probe success (1 = up)",
+      "datasource": {"type": "prometheus", "uid": "VictoriaMetrics"},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "targets": [{"refId": "A", "expr": "avg(probe_success{job=\"blackbox-healthz\"})", "legendFormat": "probe success"}]
+    },
+    {
+      "id": 3, "type": "timeseries", "title": "Health probe latency (seconds)",
+      "datasource": {"type": "prometheus", "uid": "VictoriaMetrics"},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+      "targets": [{"refId": "A", "expr": "avg(probe_duration_seconds{job=\"blackbox-healthz\"})", "legendFormat": "seconds"}]
+    },
+    {
+      "id": 4, "type": "stat", "title": "Pods ready in helm-gate-demo",
+      "datasource": {"type": "prometheus", "uid": "VictoriaMetrics"},
+      "gridPos": {"h": 8, "w": 6, "x": 12, "y": 8},
+      "targets": [{"refId": "A", "expr": "sum(kube_pod_status_ready{namespace=\"helm-gate-demo\",condition=\"true\"})"}]
+    },
+    {
+      "id": 5, "type": "stat", "title": "Metrics endpoints being scraped",
+      "datasource": {"type": "prometheus", "uid": "VictoriaMetrics"},
+      "gridPos": {"h": 8, "w": 6, "x": 18, "y": 8},
+      "targets": [{"refId": "A", "expr": "sum(up{job=\"helm-gate-apps\"})"}]
+    },
+    {
+      "id": 6, "type": "timeseries", "title": "nginx active connections",
+      "datasource": {"type": "prometheus", "uid": "VictoriaMetrics"},
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 16},
+      "targets": [{"refId": "A", "expr": "sum(nginx_connections_active{namespace=\"helm-gate-demo\"})", "legendFormat": "connections"}]
+    }
+  ]
+}
