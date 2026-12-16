@@ -87,7 +87,8 @@ Exit codes, one meaning each, and the first line of output says in words which h
 
 A violated requirement therefore never shares an exit code with an inability to check, and a broken
 checker cannot be mistaken for a failing chart. CI treats 1 as "fix the chart" and 2 and 3 as "fix the
-run", and says so in the log.
+run", and says so in the log. helm is taken from `$HELM` or from `PATH` and nowhere else, so if it is
+installed outside `PATH`, set `HELM=/path/to/helm`.
 
 Supported kinds today: `probe`, `containerPort`, `volumeClaim`, `volumeMount`, `dependency`. An
 unknown kind is reported, never silently passed.
@@ -102,7 +103,7 @@ reported as `not applicable` and the run passes.
 ### The checker's own tests
 
 ```sh
-python3 -m unittest discover -s tests -v     # 12 tests, needs helm on PATH
+python3 -m unittest discover -s tests -v     # 14 tests, needs helm on PATH
 ```
 
 Each defect found in review has a test that fails without its fix. The small charts they need are
@@ -116,12 +117,14 @@ written into a temporary directory at test time, so the repository carries no fi
 - no silent replacement: `merge()` keeps the derived verdict on an id clash, and a dependency chart
   that is unpacked in `charts/` but renders nothing must be reported as violated
 - unique ids: two Deployments that both have a container named `web` keep separate ids
+- helm resolution: helm comes from `$HELM` or `PATH` only, so a guessed absolute path cannot make
+  "helm is missing" impossible to produce
 
 ## Verified and not verified
 
 Verified here, on a fresh clone of this repo, with Helm 3.16.3: the chart renders, both paths read the
 same values, the gate passes on the chart, fails when a derived requirement stops being met, and
-passes on a second unrelated chart with no code change. The checker's 12 tests pass here.
+passes on a second unrelated chart with no code change. The checker's 14 tests pass here.
 
 Not verified, because there is no cluster here: no `helm install` has been run, no Argo CD sync has
 been performed, no pod has been seen Running. The two command blocks above are the steps, not a
