@@ -1,0 +1,17 @@
+{{- if .Values.alertRules }}
+# The app declares its own alert rules. scripts/sync-rules.sh collects every ConfigMap with this
+# label into Prometheus's rule directory, so the chart stays the source of the rules.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-alert-rules
+  labels:
+    helm-gate/rules: "true"
+    app: {{ .Release.Name }}-web
+data:
+  {{ .Release.Name }}.yml: |
+    groups:
+      - name: {{ .Release.Name }}
+        rules:
+{{ toYaml .Values.alertRules | indent 10 }}
+{{- end }}

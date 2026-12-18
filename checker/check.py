@@ -29,6 +29,7 @@ says in words which of the four happened.
 """
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -426,11 +427,160 @@ class Parser(argparse.ArgumentParser):
         raise SystemExit(EXIT_ERROR)
 
 
+# ---------------------------------------------------------------- platform facts (the observe layer)
+
+def load_platform(directory):
+    """Read the manifests that provide scraping, storage, querying and alerting."""
+    facts = {"docs": [], "dashboards": [], "scripts": []}
+    if not directory or not os.path.isdir(directory):
+        return facts
+    for root, _dirs, files in os.walk(directory):
+        for name in sorted(files):
+            path = os.path.join(root, name)
+            if name.endswith((".yaml", ".yml")):
+                try:
+                    with open(path, encoding="utf-8") as handle:
+                        for doc in yaml.safe_load_all(handle):
+                            if isinstance(doc, dict):
+                                facts["docs"].append(doc)
+                except Exception:
+                    continue
+            elif name.endswith(".json") and "dashboard" in root.lower():
+                try:
+                    with open(path, encoding="utf-8") as handle:
+                        facts["dashboards"].append(json.load(handle))
+                except Exception:
+                    continue
+    scripts = os.path.join(os.path.dirname(os.path.abspath(directory)), "scripts")
+    if os.path.isdir(scripts):
+        facts["scripts"] = sorted(os.listdir(scripts))
+    return facts
+
+
+def prometheus_config(facts):
+    for doc in facts["docs"]:
+        for value in (doc.get("data") or {}).values():
+            if isinstance(value, str) and "scrape_configs" in value:
+                try:
+                    return yaml.safe_load(value) or {}
+                except Exception:
+                    return {}
+    return {}
+
+
+def platform_services(facts):
+    out = {}
+    for doc in facts["docs"]:
+        if doc.get("kind") == "Service":
+            name = (doc.get("metadata") or {}).get("name")
+            out[name] = [(p.get("name"), p.get("port")) for p in (doc.get("spec") or {}).get("ports") or []]
+    return out
+
+
+def host_port(url):
+    rest = url.split("://", 1)[-1].split("/", 1)[0]
+    host, _, port = rest.partition(":")
+    return host, port or "80"
+
+
+def grafana_datasources(facts):
+    out = []
+    for doc in facts["docs"]:
+        for value in (doc.get("data") or {}).values():
+            if isinstance(value, str) and "datasources" in value:
+                try:
+                    parsed = yaml.safe_load(value) or {}
+                except Exception:
+                    continue
+                for ds in parsed.get("datasources") or []:
+                    out.append({"name": ds.get("name"), "url": ds.get("url"), "type": ds.get("type")})
+    return out
+
+
+def chart_declares_metrics(docs):
+    for doc in docs:
+        if doc.get("kind") == "Service":
+            for port in (doc.get("spec") or {}).get("ports") or []:
+                if port.get("name") == "metrics":
+                    return True
+        if doc.get("kind") in ("Deployment", "StatefulSet", "DaemonSet"):
+            annotations = (((doc.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations") or {}
+            if str(annotations.get("prometheus.io/scrape", "")).lower() == "true":
+                return True
+    return False
+
+
+def derive_observability(docs, facts):
+    """Rules that exist only because the chart declared a metrics endpoint."""
+    if not chart_declares_metrics(docs):
+        return []
+
+    out = []
+    prom = prometheus_config(facts)
+    services = platform_services(facts)
+    scrape_configs = prom.get("scrape_configs") or []
+    remote_writes = prom.get("remote_write") or []
+    rule_files = prom.get("rule_files") or []
+
+    annotation_discovery = False
+    for job in scrape_configs:
+        has_pod_sd = any(sd.get("role") == "pod" for sd in job.get("kubernetes_sd_configs") or [])
+        job_text = json.dumps(job)
+        if has_pod_sd and ("prometheus.io/scrape" in job_text or "prometheus_io_scrape" in job_text):
+            annotation_discovery = True
+    out.append({"id": "derived/metrics-endpoint/is-scraped", "ok": annotation_discovery, "source": "derived",
+                "detail": "a scrape job discovers pods by the prometheus.io/scrape annotation the chart sets"
+                          if annotation_discovery else
+                          "the chart declares a metrics endpoint but nothing in monitoring/ discovers it"})
+
+    store_host = None
+    if remote_writes:
+        store_host, _p = host_port(remote_writes[0].get("url", ""))
+    store_name = store_host.split(".")[0] if store_host else None
+    store_exists = bool(store_name) and store_name in services
+    out.append({"id": "derived/scrape/series-have-a-store", "ok": store_exists, "source": "derived",
+                "detail": ("Prometheus remote_writes to %s, which is a Service in monitoring/" % store_host)
+                          if store_exists else
+                          ("no remote_write, or its host %r is not a Service in monitoring/" % store_host)})
+
+    ds = grafana_datasources(facts)
+    ds_matches = any(store_host and e.get("url") and host_port(e["url"])[0] == store_host for e in ds)
+    out.append({"id": "derived/store/is-queryable-by-the-dashboard-tool", "ok": ds_matches, "source": "derived",
+                "detail": "a Grafana datasource points at the same store Prometheus writes to" if ds_matches
+                          else "no Grafana datasource points at the store Prometheus writes to"})
+
+    retention = False
+    for doc in facts["docs"]:
+        if doc.get("kind") in ("Deployment", "StatefulSet") and store_name and store_name in str((doc.get("metadata") or {}).get("name", "")):
+            for container in (((doc.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or []:
+                if any("retention" in str(arg) for arg in container.get("args") or []):
+                    retention = True
+    out.append({"id": "derived/store/retention-is-declared", "ok": retention, "source": "derived",
+                "detail": "the store's manifest declares a retention period" if retention
+                          else "the store runs with whatever its default retention is, declared nowhere"})
+
+    declares_rules = any("helm-gate/rules" in str((d.get("metadata") or {}).get("labels") or {}) for d in docs)
+    if declares_rules:
+        loaded = bool(rule_files) and any("sync-rules" in name for name in facts["scripts"])
+        out.append({"id": "derived/alert-rules/declared-rules-are-loaded", "ok": loaded, "source": "derived",
+                    "detail": "the chart declares alert rules, Prometheus has a rule_files path and scripts/ holds the collector"
+                              if loaded else
+                              "the chart declares alert rules but Prometheus has no rule_files path or no collector script"})
+
+    ds_names = {e.get("name") for e in ds if e.get("name")}
+    dashboard_ok = any(any(n and ('"%s"' % n) in json.dumps(dash) for n in ds_names) for dash in facts["dashboards"])
+    out.append({"id": "derived/dashboard/reads-a-declared-datasource", "ok": dashboard_ok, "source": "derived",
+                "detail": "a dashboard in monitoring/ binds its panels to a datasource declared in monitoring/" if dashboard_ok
+                          else "no dashboard in monitoring/ binds to a declared datasource"})
+    return out
+
+
 def main():
     parser = Parser(description="Derive and check a chart's requirements against its rendered objects.")
     parser.add_argument("chart", nargs="?", default=".", help="chart directory")
     parser.add_argument("--set", dest="sets", action="append", default=[], help="helm --set, repeatable")
     parser.add_argument("--advisory", action="store_true", help="show advisory findings too")
+    parser.add_argument("--platform", default="monitoring", help="directory holding the observe-layer manifests")
     args = parser.parse_args()
 
     helm = helm_binary()
@@ -456,7 +606,8 @@ def main():
         return EXIT_INDETERMINATE
 
     docs = objects(completed.stdout)
-    results = merge(derive(docs), declared(args.chart, docs, values))
+    facts = load_platform(args.platform)
+    results = merge(derive(docs) + derive_observability(docs, facts), declared(args.chart, docs, values))
     hard = [r for r in results if not r.get("advisory")]
     failed = [r for r in hard if not r["ok"]]
     skipped = [r for r in results if r.get("skipped")]
@@ -472,6 +623,9 @@ def main():
     if args.advisory:
         for r in [x for x in results if x.get("advisory")]:
             print("  adv  %-*s %s" % (width, r["id"], r["detail"]))
+    if facts["dashboards"]:
+        print("  declared: the metric names a dashboard queries are chosen by a person; the gate checks")
+        print("            that the dashboard reads a declared datasource, not that the metric choice is right")
     derived_n = len([r for r in hard if r["source"].startswith("derived")])
     print("  %d requirement(s): %d derived from the rendered objects, %d declared, %d unsatisfied, %d not applicable"
           % (len(hard), derived_n, len(hard) - derived_n, len(failed), len(skipped)))

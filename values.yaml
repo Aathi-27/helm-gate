@@ -7,7 +7,8 @@ app:
     pullPolicy: IfNotPresent
   ports:
     http: 8080
-    metrics: 9090
+    # the Service's metrics port; it targets the exporter's port above
+    metrics: 9113
   service:
     enabled: true
     port: 80
@@ -18,7 +19,13 @@ app:
   metrics:
     # false removes the metrics port and Service, which is how the failing run is produced
     enabled: true
-    path: /metrics
+    # nginx serves its own counters here; the exporter beside it turns them into Prometheus metrics
+    stubStatusPath: /stub_status
+    exporter:
+      repository: nginx/nginx-prometheus-exporter
+      tag: "1.3.0"
+      pullPolicy: IfNotPresent
+      port: 9113
   replicas: 1
 
 datastore:
@@ -49,3 +56,21 @@ requirements:
 hook:
   # the PostSync hook Job in templates/hook.yaml is unverified; off by default
   enabled: false
+
+# The app's own alert rules. Rendered into a ConfigMap the collector script loads into Prometheus,
+# so a new app brings its alerts with it instead of someone editing a central rules file.
+alertRules:
+  - alert: ShopMetricsEndpointDown
+    expr: up{job="helm-gate-apps"} == 0
+    for: 1m
+    labels:
+      severity: warning
+    annotations:
+      summary: "the shop's metrics endpoint is not scrapeable"
+  - alert: ShopHealthProbeFailing
+    expr: probe_success{job="blackbox-healthz"} == 0
+    for: 2m
+    labels:
+      severity: critical
+    annotations:
+      summary: "the shop's health endpoint is failing"
