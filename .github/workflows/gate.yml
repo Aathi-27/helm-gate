@@ -10,12 +10,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: azure/setup-helm@v4
         with:
           version: v3.16.3
       - name: Install the checker's one dependency
         run: python3 -m pip install --quiet pyyaml
+      - name: Test the checker itself
+        run: python3 -m unittest discover -s tests -v
       - name: Gate the chart
-        run: python3 checker/check.py .
+        run: |
+          set +e
+          python3 checker/check.py .
+          code=$?
+          set -e
+          case "$code" in
+            0) echo "::notice::gate PASS: every requirement held" ;;
+            1) echo "::error::gate FAIL: a requirement was violated, so fix the chart"; exit 1 ;;
+            2) echo "::error::gate INDETERMINATE: nothing was checked (helm, render or values). Fix the run, not the chart."; exit 2 ;;
+            *) echo "::error::gate ERROR: the checker itself failed. This is not a verdict on the chart."; exit 3 ;;
+          esac
       - name: Gate the second chart, to prove the checker is not tied to this app
         run: python3 checker/check.py examples/worker
