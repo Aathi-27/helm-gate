@@ -19,6 +19,8 @@ app:
   metrics:
     # false removes the metrics port and Service, which is how the failing run is produced
     enabled: true
+    # the exporter's own path, and the path the pod annotation and the contract both name
+    path: /metrics
     # nginx serves its own counters here; the exporter beside it turns them into Prometheus metrics
     stubStatusPath: /stub_status
     exporter:
@@ -74,3 +76,55 @@ alertRules:
       severity: critical
     annotations:
       summary: "the shop's health endpoint is failing"
+
+# What each workload emits, in the chart's own words. Checker/check.py judges the rendered objects
+# against it before a merge; verifier/verify.py asks the running system after the rollout whether
+# each of these is actually there. The block is a declaration, never evidence: every answer comes
+# from the Kubernetes API, the metrics store, the log store or the rules API.
+#
+# The key under workloads is carried onto the pod template as the annotation helm-gate/workload, so
+# the verifier maps live pods to workloads by that annotation instead of guessing from names.
+contract:
+  workloads:
+    web:
+      vmLogs:
+        collector: fluent-bit
+      applicationLogs:
+        source: container
+        sink: victorialogs
+        startupLine: "start worker process"
+      vmMetrics:
+        collector: node-exporter
+      podMetrics:
+        collector: kube-state-metrics
+      applicationMetrics:
+        portRef: app.ports.metrics
+        path: /metrics
+        interval: 30s
+        sink: victoriametrics
+      exporters:
+        - name: nginx
+          container: exporter
+          portRef: app.metrics.exporter.port
+          upstreamPortRef: app.ports.http
+          successMetric: nginx_exporter_up
+      extraMonitoring:
+        - name: healthz
+          kind: blackbox
+          targetRef: app.probePath
+          rule: ShopHealthProbeFailing
+          probeJob: blackbox-healthz
+          probeMetric: probe_success
+    datastore:
+      vmLogs:
+        collector: fluent-bit
+      applicationLogs:
+        exempt: true
+        reason: "the stock image writes no application log of its own"
+      vmMetrics:
+        collector: node-exporter
+      podMetrics:
+        collector: kube-state-metrics
+      applicationMetrics:
+        exempt: true
+        reason: "no metrics endpoint in the image"

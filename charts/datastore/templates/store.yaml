@@ -27,6 +27,8 @@ spec:
     metadata:
       labels:
         app: {{ .Release.Name }}-datastore
+      annotations:
+        helm-gate/workload: datastore
     spec:
       containers:
         - name: datastore

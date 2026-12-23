@@ -12,6 +12,9 @@ that refuses the chart when the objects it renders do not satisfy the requiremen
 | `templates/app.yaml` | Deployment + Service, every field from values |
 | `charts/datastore/` | the dependency's own chart, with its own declared requirement |
 | `checker/check.py` | the gate: renders the chart, reads the declared requirements, checks the rendered objects |
+| `verifier/verify.py` | the post-deploy half: asks the running system whether each declared signal is really there |
+| `policy/policy.yaml` | the platform's policy: which signal classes are mandatory, and which exemptions are granted |
+| `docs/post-deploy-validation.md` | what the post-deploy check validates, what it fails on, and what is still open |
 | `argocd/application.yaml` | the Argo CD Application: same repo, same chart, same values |
 | `examples/worker/` | a second, unrelated chart, to show the checker needs no change per app |
 
@@ -119,6 +122,32 @@ written into a temporary directory at test time, so the repository carries no fi
 - unique ids: two Deployments that both have a container named `web` keep separate ids
 - helm resolution: helm comes from `$HELM` or `PATH` only, so a guessed absolute path cannot make
   "helm is missing" impossible to produce
+
+## Post-deploy validation
+
+The checker judges the rendered objects, so it can prove a metrics port is declared and reachable and
+nothing about whether anything is ever scraped. `verifier/verify.py` runs after the rollout and asks
+the live system, per pod: is there a line from this pod's node in the log store, is this pod's own
+startup line there, is node exporter's target for its node up, does kube-state-metrics hold a series
+for its UID, is the app's target up on the declared port and path, is the exporter's success metric
+there, is the declared alert rule loaded, and is every pod in the namespace one the chart accounts
+for. Every answer comes from an API; `values.yaml` only supplies the list of questions.
+
+```
+$ python3 verifier/verify.py check --chart . --namespace helm-gate-demo --release helm-gate \
+    --revision fec8f44 --k8s-api ... --metrics-url ... --logs-url ... --policy policy/policy.yaml
+verdict: PASS (19 requirement(s) verified against live evidence, 3 exempt)
+  ok   logs/web/helm-gate-web-7d9f-abcde/application-log-startup-line    the startup line 'start worker process' is in its own stream since the pod started
+  ok   metrics/web/helm-gate-web-7d9f-abcde/application-metrics-target-up  the target for this pod is up, on port 9113 at /metrics
+  ok   exporters/web/nginx/helm-gate-web-7d9f-abcde-success-metric       the success metric nginx_exporter_up is present for this pod
+  skip exempt/datastore/applicationMetrics                              exempt: no metrics endpoint in the image (owner platform-team, expires 2027-06-30)
+  22 requirement(s): 19 verified, 3 exempt (not verified), 0 violated, 0 unknown
+```
+
+Same four exit codes as the checker, same rule that an unreadable store is INDETERMINATE and never a
+PASS. `--mode platform` writes a verdict record a promotion reads; `--mode hook` fails an Argo
+PostSync hook instead. Details, the assumptions, and the two decisions left open are in
+[`docs/post-deploy-validation.md`](docs/post-deploy-validation.md).
 
 ## Verified and not verified
 

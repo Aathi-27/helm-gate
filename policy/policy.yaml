@@ -1,0 +1,51 @@
+# The platform's policy: which signal classes are mandatory, and the exceptions it grants.
+#
+# This file is the answer to "who says a signal is mandatory". It is not the application's chart,
+# because a chart that writes its own rules can delete them. The verifier reads it as data; the
+# verifier's --policy-source app switch exists only to demonstrate the weaker alternative.
+apiVersion: helm-gate/v1
+kind: Policy
+revision: 2026-12-24.1
+
+# Every workload in every release must declare all five. A class that is absent is a FAIL, and a
+# class the chart asks to be excused from needs a grant below.
+mandatory:
+  - vmLogs
+  - applicationLogs
+  - vmMetrics
+  - podMetrics
+  - applicationMetrics
+
+# digest: a running pod is only the release that was verified if its image is pinned by digest.
+# tag:    compare the image string as rendered. Weaker, and only here so the demo can run before
+#         its chart pins digests. The v3 contract decided digest; flipping this line is the change.
+imageBinding: tag
+
+# The check that subtracts the chart's pods from the namespace is only reliable when one release
+# owns the namespace. Where that is not true, the verifier reports INDETERMINATE instead of guessing.
+namespacePerRelease: true
+
+# The adapters that let the verifier ask a collector where its evidence lands. A collector with no
+# adapter is INDETERMINATE, never a pass: the platform cannot say what its own agent ships.
+collectors:
+  node-exporter:
+    kind: metrics
+    job: node-exporter
+    nodeLabel: instance
+  kube-state-metrics:
+    kind: metrics
+    job: kube-state-metrics
+    podMetric: kube_pod_info
+  fluent-bit:
+    kind: logs
+    nodeField: node_name
+
+# Exemptions. Each is a grant by someone accountable, for one release and workload, with an expiry.
+# Nothing in the application can add one of these; the chart can only ask.
+exemptions:
+  - release: helm-gate
+    workload: datastore
+    classes: [applicationLogs, applicationMetrics]
+    owner: platform-team
+    reason: "the demo's stock image writes no application log of its own and serves no metrics endpoint"
+    expires: "2027-06-30"

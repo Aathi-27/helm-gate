@@ -40,6 +40,7 @@ spec:
       labels:
         app: {{ .Release.Name }}-web
       annotations:
+        helm-gate/workload: web
         prometheus.io/scrape: {{ .Values.app.metrics.enabled | quote }}
         prometheus.io/port: {{ .Values.app.ports.metrics | quote }}
         prometheus.io/path: {{ .Values.app.metrics.path | quote }}
