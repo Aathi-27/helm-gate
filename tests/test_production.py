@@ -191,6 +191,20 @@ class Base(unittest.TestCase):
         with open(self.policy, "a", encoding="utf-8") as handle:
             handle.write(text)
 
+    def write_chart_yaml(self, text):
+        with open(os.path.join(self.chart, "Chart.yaml"), "w", encoding="utf-8") as handle:
+            handle.write(text)
+        fake_sources.STAMPS = self.stamps_of(self.chart)
+        self.build_pods()
+
+    def write_dependency(self, name, values_text):
+        directory = os.path.join(self.chart, "charts", name)
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, "values.yaml"), "w", encoding="utf-8") as handle:
+            handle.write(values_text)
+        fake_sources.STAMPS = self.stamps_of(self.chart)
+        self.build_pods()
+
     def write_manifests(self, text):
         with open(self.manifests, "w", encoding="utf-8") as handle:
             handle.write(text)
@@ -417,6 +431,113 @@ spec:
         result = self.run_production()
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertIn("not fail or advisory", result.stdout)
+
+
+class CrossDependency(Base):
+    """The narrow version: a declared dependency has to be a live object in this release."""
+
+    def test_no_declared_dependency_is_reported_as_nothing_to_correlate(self):
+        result = self.run_production()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("cross-dependency/nothing-declared", result.stdout)
+        self.assertIn("nothing to correlate", result.stdout)
+
+    def test_a_dependency_with_a_live_workload_passes(self):
+        self.write_dependency("worker", "image: busybox:1.36\n")
+        self.write_chart_yaml("apiVersion: v2\nname: shop\nversion: 0.1.0\n"
+                              "dependencies:\n  - name: worker\n    version: 0.1.0\n")
+        result = self.run_production()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ok   cross-dependency/worker/resolves-to-a-live-object", result.stdout)
+        self.assertIn("live pod(s) carry the dependency's workload", result.stdout)
+
+    def test_a_dependency_that_renders_nothing_is_indeterminate(self):
+        self.write_dependency("cache", "image: redis:7\n")
+        self.write_chart_yaml("apiVersion: v2\nname: shop\nversion: 0.1.0\n"
+                              "dependencies:\n  - name: cache\n    version: 0.1.0\n")
+        result = self.run_production()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("??   cross-dependency/cache/resolves-to-a-live-object", result.stdout)
+        self.assertIn("resolves to nothing", result.stdout)
+        self.assertNotIn("verdict: PASS", result.stdout)
+
+    def test_a_dependency_disabled_by_its_condition_is_not_checked(self):
+        self.write_dependency("worker", "image: busybox:1.36\n")
+        self.write_chart_yaml("apiVersion: v2\nname: shop\nversion: 0.1.0\n"
+                              "dependencies:\n  - name: worker\n    version: 0.1.0\n"
+                              "    condition: worker.enabled\n")
+        self.write_chart(VALUES + "worker:\n  enabled: false\n")
+        result = self.run_production()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("n/r  cross-dependency/worker/resolves-to-a-live-object", result.stdout)
+        self.assertIn("not applicable", result.stdout)
+
+    def test_a_dependency_that_renders_but_has_no_live_object_is_indeterminate(self):
+        self.write_dependency("worker", "image: busybox:1.36\n")
+        self.write_chart_yaml("apiVersion: v2\nname: shop\nversion: 0.1.0\n"
+                              "dependencies:\n  - name: worker\n    version: 0.1.0\n")
+        self.platform.pods = [item for item in self.platform.pods if item["metadata"]["name"] != WORKER
+                              and item["metadata"]["name"] != WORKER2]
+        result = self.run_production()
+        self.assertIn("??   cross-dependency/worker/resolves-to-a-live-object", result.stdout)
+        self.assertIn("nothing proves it is live", result.stdout)
+
+    def test_a_dependency_that_renders_only_a_live_service_passes(self):
+        self.write_dependency("datastore", "image: nginx:1.27.0\n")
+        self.write_chart_yaml("apiVersion: v2\nname: shop\nversion: 0.1.0\n"
+                              "dependencies:\n  - name: datastore\n    version: 0.1.0\n")
+        self.write_manifests(MANIFESTS + """---
+apiVersion: v1
+kind: Service
+metadata:
+  name: helm-gate-datastore
+  labels:
+    app: helm-gate-datastore
+spec:
+  selector:
+    app: helm-gate-web
+  ports:
+    - name: http
+      port: 80
+""")
+        self.platform.endpoints["helm-gate-datastore"] = {"subsets": [{"addresses": [{"ip": "10.0.0.8"}]}]}
+        result = self.run_production()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ok   cross-dependency/datastore/resolves-to-a-live-object", result.stdout)
+        self.assertIn("which exist in this release's namespace", result.stdout)
+
+    def test_a_dependency_whose_only_service_is_absent_is_indeterminate(self):
+        self.write_dependency("datastore", "image: nginx:1.27.0\n")
+        self.write_chart_yaml("apiVersion: v2\nname: shop\nversion: 0.1.0\n"
+                              "dependencies:\n  - name: datastore\n    version: 0.1.0\n")
+        self.write_manifests(MANIFESTS + """---
+apiVersion: v1
+kind: Service
+metadata:
+  name: helm-gate-datastore
+  labels:
+    app: helm-gate-datastore
+spec:
+  selector:
+    app: helm-gate-web
+  ports:
+    - name: http
+      port: 80
+""")
+        result = self.run_production()
+        self.assertIn("??   cross-dependency/datastore/resolves-to-a-live-object", result.stdout)
+        self.assertIn("are not in the namespace, so it resolves to nothing", result.stdout)
+
+    def test_a_values_requirement_of_kind_dependency_is_correlated_too(self):
+        """The chart states the same dependency in values.yaml; both declarations are read."""
+        self.write_chart(VALUES + """requirements:
+  - id: worker
+    kind: dependency
+    chart: worker
+""")
+        result = self.run_production()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ok   cross-dependency/worker/resolves-to-a-live-object", result.stdout)
 
 
 if __name__ == "__main__":

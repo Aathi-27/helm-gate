@@ -34,6 +34,10 @@ from datetime import datetime, timedelta, timezone
 import yaml
 
 import verify
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "checker"))
+import check as checker  # noqa: E402  the same notion of "which rendered objects a dependency owns"
+
 from verify import (EXIT_ERROR, EXIT_FAIL, EXIT_INDETERMINATE, EXIT_PASS, VERDICT_FAIL,
                     VERDICT_INDETERMINATE, VERDICT_PASS, SourceError, iso, miss, result, unknown)
 
@@ -356,7 +360,95 @@ def check_service_selectors(ctx, rendered, docs):
                             % selector))
     return out
 
-CHECKS = [("health", check_health), ("anti-patterns", check_anti_patterns)]
+# ------------------------------------------------------------------------- cross-dependency
+
+def declared_dependencies(chart_dir, values):
+    """Every dependency the chart declares, with the condition that decides whether it applies.
+
+    Two declarations mean the same thing and both are read: Chart.yaml's dependencies list, which
+    Helm itself resolves, and a values.yaml requirement of kind dependency, which is how this chart
+    also states it. Duplicates collapse to one entry.
+    """
+    out = {}
+    path = os.path.join(chart_dir, "Chart.yaml")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as handle:
+            chart = yaml.safe_load(handle) or {}
+        for dep in chart.get("dependencies") or []:
+            name = dep.get("name")
+            if name:
+                out[name] = dep.get("condition")
+    for raw in values.get("requirements") or []:
+        if isinstance(raw, dict) and raw.get("kind") == "dependency" and raw.get("chart"):
+            out.setdefault(raw["chart"], raw.get("when"))
+    return sorted(out.items())
+
+
+def check_cross_dependencies(ctx, contract, rendered, docs, pods):
+    """The narrow version: a declared dependency has to be a live object in this release.
+
+    What it does not claim: that the app actually uses the dependency, that the dependency is the
+    right one, or that a dependency's own dependencies are live. Those are the open questions in
+    docs/production-checks.md.
+    """
+    dependencies = declared_dependencies(ctx["chart"], ctx["values"])
+    if not dependencies:
+        return [result("cross-dependency/nothing-declared", True,
+                       "the chart declares no dependency, so there is nothing to correlate",
+                       notChecked=True)]
+    out = []
+    for name, condition in dependencies:
+        rid = "cross-dependency/%s/resolves-to-a-live-object" % name
+        if condition and not verify.lookup(ctx["values"], condition):
+            out.append(result(rid, True, "not applicable: %s is false in the effective values"
+                              % condition, advisory=True))
+            continue
+        try:
+            owned = checker.rendered_by(name, docs)
+        except Exception as exc:                      # the heuristic is not allowed to crash a run
+            out.append(unknown(rid, "the rendered objects could not be attributed: %s" % exc))
+            continue
+        if not owned:
+            out.append(unknown(rid, "the chart declares %s but nothing in the render came from it, so "
+                                    "the dependency resolves to nothing" % name))
+            continue
+        keys = {verify.workload_annotation(doc) for doc in owned
+                if doc.get("kind") in verify.WORKLOAD_KINDS and verify.workload_annotation(doc)}
+        live = [pod for pod in pods if pod["workload"] in keys]
+        if live:
+            out.append(result(rid, True, "%d live pod(s) carry the dependency's workload(s) %s, in "
+                                         "this release's namespace"
+                              % (len(live), ", ".join(sorted(keys)))))
+            continue
+        services = [(doc.get("metadata") or {}).get("name") for doc in owned
+                    if doc.get("kind") == "Service" and (doc.get("metadata") or {}).get("name")]
+        if services:
+            missing, unreadable = [], []
+            for service in services:
+                try:
+                    ctx["sources"].endpoints(ctx["namespace"], service)
+                except NotFound:
+                    missing.append(service)
+                except SourceError as exc:
+                    unreadable.append(str(exc))
+            if unreadable:
+                out.append(unknown(rid, "the dependency's Service could not be read: %s"
+                                   % "; ".join(unreadable)))
+            elif missing:
+                out.append(unknown(rid, "the dependency renders %d object(s) but no live workload "
+                                        "carries it and Service(s) %s are not in the namespace, so it "
+                                        "resolves to nothing"
+                                   % (len(owned), ", ".join(missing))))
+            else:
+                out.append(result(rid, True, "the dependency renders Service(s) %s, which exist in "
+                                             "this release's namespace" % ", ".join(services)))
+            continue
+        out.append(unknown(rid, "the dependency renders %d object(s) but no workload and no Service, "
+                                "so nothing proves it is live" % len(owned)))
+    return out
+
+CHECKS = [("health", check_health), ("anti-patterns", check_anti_patterns),
+          ("cross-dependency", check_cross_dependencies)]
 
 
 # ------------------------------------------------------------------------------------------ run
@@ -415,7 +507,7 @@ def cmd_check(args):
            "now": now, "window_start": now - timedelta(minutes=args.window_minutes),
            "argocd_app": args.argocd_app, "argocd_namespace": args.argocd_namespace,
            "ttl_minutes": args.ttl, "stamps": stamps,
-           "rules": rules,
+           "rules": rules, "chart": args.chart,
            "freshness": args.freshness or policy.get("healthFreshnessSeconds")
            or DEFAULT_FRESHNESS_SECONDS}
 

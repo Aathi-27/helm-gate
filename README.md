@@ -15,6 +15,7 @@ that refuses the chart when the objects it renders do not satisfy the requiremen
 | `verifier/verify.py` | the post-deploy half: asks the running system whether each declared signal is really there |
 | `policy/policy.yaml` | the platform's policy: which signal classes are mandatory, and which exemptions are granted |
 | `docs/post-deploy-validation.md` | what the post-deploy check validates, what it fails on, and what is still open |
+| `docs/production-checks.md` | the production stage: health, anti-pattern review, the narrow cross-dependency check, and the question it leaves open |
 | `argocd/application.yaml` | the Argo CD Application: same repo, same chart, same values |
 | `examples/worker/` | a second, unrelated chart, to show the checker needs no change per app |
 
@@ -148,6 +149,10 @@ Same four exit codes as the checker, same rule that an unreadable store is INDET
 PASS. `--mode platform` writes a verdict record a promotion reads; `--mode hook` fails an Argo
 PostSync hook instead. Details, the assumptions, and the two decisions left open are in
 [`docs/post-deploy-validation.md`](docs/post-deploy-validation.md).
+
+The production stage that runs after the same chart is promoted is in
+`verifier/production.py`; what it checks and what it deliberately does not is
+[`docs/production-checks.md`](docs/production-checks.md).
 
 ## Verified and not verified
 
