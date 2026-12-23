@@ -375,6 +375,9 @@ def load_policy(path, source="platform"):
         "logRetentionHours": raw.get("logRetentionHours"),
         # How old a health sample may be before production stops calling it a signal.
         "healthFreshnessSeconds": raw.get("healthFreshnessSeconds"),
+        # The production stage's own settings (anti-pattern severities), read here so one policy
+        # file and one loader decide them.
+        "production": raw.get("production") or {},
         "exemptions": exemptions,
         "source": source,
     }

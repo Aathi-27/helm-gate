@@ -202,7 +202,161 @@ def check_health(ctx, contract, rendered, docs, pods):
     return out
 
 
-CHECKS = [("health", check_health)]
+# --------------------------------------------------------------------------------- anti-patterns
+
+# A first pass, and only that: shapes that make a release fragile in production. Each rule is named
+# here, is checked against the rendered and the live objects, and has its own test. Which shapes a
+# release may not ship with is the platform owner's decision, so the policy can downgrade any rule
+# to advisory; nothing here can be silently dropped, because an unknown rule name in the policy is
+# an ERROR and an unknown severity is an ERROR.
+DEFAULT_RULES = ("single-replica", "no-resource-limits", "floating-tag", "no-readiness-probe",
+                 "service-selects-nothing")
+
+
+class RuleError(Exception):
+    """The policy's anti-pattern block names a rule that does not exist, or a severity it cannot."""
+
+
+def rule_severities(policy):
+    configured = ((policy.get("production") or {}).get("antiPatterns")) or {}
+    if not isinstance(configured, dict):
+        raise RuleError("production.antiPatterns must be a map of rule name to fail or advisory")
+    unknown = set(configured) - set(DEFAULT_RULES)
+    if unknown:
+        raise RuleError("production.antiPatterns names rule(s) that do not exist: %s"
+                        % ", ".join(sorted(unknown)))
+    out = {}
+    for name in DEFAULT_RULES:
+        severity = str(configured.get(name) or "fail").lower()
+        if severity not in ("fail", "advisory"):
+            raise RuleError("production.antiPatterns.%s is %r, not fail or advisory"
+                            % (name, severity))
+        out[name] = severity
+    return out
+
+
+def rule_row(ctx, rule, rid, ok, detail):
+    """A violated rule is FAIL, unless the policy downgraded that rule to advisory."""
+    if ctx["rules"].get(rule) == "advisory":
+        return result(rid, ok, "advisory (%s): %s" % (rule, detail), advisory=True)
+    return result(rid, ok, detail)
+
+
+def image_tag(image):
+    """(tag, pinned_by_digest) for an image reference, without being fooled by a registry port."""
+    ref = str(image or "")
+    if "@sha256:" in ref:
+        return None, True
+    name = ref.rsplit("/", 1)[-1]
+    if ":" in name:
+        return name.rsplit(":", 1)[1], False
+    return None, False
+
+
+def limits_missing(container):
+    limits = ((container.get("resources") or {}).get("limits")) or {}
+    return sorted(field for field in ("cpu", "memory") if not limits.get(field))
+
+
+def check_anti_patterns(ctx, contract, rendered, docs, pods):
+    out = []
+    for name, item in sorted(rendered.items()):
+        rid = "antipattern/%s/single-replica" % name
+        if item["kind"] == "DaemonSet":
+            out.append(rule_row(ctx, "single-replica", rid, True,
+                                "a DaemonSet runs on every node, so its replica count is the node count"))
+        else:
+            replicas = item.get("replicas")
+            if not isinstance(replicas, int) or isinstance(replicas, bool):
+                replicas = 1
+            out.append(rule_row(ctx, "single-replica", rid, replicas >= 2,
+                                "%d replica(s) rendered; production wants at least 2, or one lost node "
+                                "takes the workload down" % replicas))
+        for container, spec in sorted(item["containers"].items()):
+            rid = "antipattern/%s/%s/has-resource-limits" % (name, container)
+            missing = limits_missing(spec)
+            out.append(rule_row(ctx, "no-resource-limits", rid, not missing,
+                                "cpu and memory limits are declared" if not missing
+                                else "no %s limit: one runaway pod can starve its node"
+                                     % " or ".join(missing)))
+            rid = "antipattern/%s/%s/has-readiness-probe" % (name, container)
+            probe = spec.get("readinessProbe")
+            out.append(rule_row(ctx, "no-readiness-probe", rid, bool(probe),
+                                "a readiness probe is declared" if probe
+                                else "no readiness probe: traffic reaches this container before it "
+                                     "can serve it"))
+            rid = "antipattern/%s/%s/image-is-not-a-floating-tag" % (name, container)
+            tag, pinned = image_tag(spec.get("image"))
+            if pinned:
+                out.append(rule_row(ctx, "floating-tag", rid, True,
+                                    "the image is pinned by digest"))
+            else:
+                ok = tag is not None and tag != "latest"
+                out.append(rule_row(ctx, "floating-tag", rid, ok,
+                                    "the image is tagged %s" % tag if ok else
+                                    "the image is %r: an unpinned or latest tag makes the running "
+                                    "image differ from the one that was verified"
+                                    % (spec.get("image") or "")))
+        out.extend(check_live_shapes(ctx, name, item, pods))
+
+    out.extend(check_service_selectors(ctx, rendered, docs))
+    return out
+
+
+def check_live_shapes(ctx, name, item, pods):
+    """The render is a promise; the pod spec is what runs. Both have to carry the shape."""
+    out = []
+    live = {}
+    try:
+        for raw in ctx["sources"].pods(ctx["namespace"]):
+            meta = raw.get("metadata") or {}
+            if (meta.get("annotations") or {}).get(verify.ANNOTATION) != name:
+                continue
+            for container in ((raw.get("spec") or {}).get("containers") or []):
+                live.setdefault(container.get("name"), container)
+    except SourceError as exc:
+        return [unknown("antipattern/%s/live-spec-is-readable" % name,
+                        "the live pod spec could not be read: %s" % exc)]
+    for container in sorted(live):
+        spec = live[container]
+        rid = "antipattern/live/%s/%s/has-resource-limits" % (name, container)
+        missing = limits_missing(spec)
+        out.append(rule_row(ctx, "no-resource-limits", rid, not missing,
+                            "the live container declares cpu and memory limits" if not missing
+                            else "the live container runs without a %s limit"
+                                 % " or ".join(missing)))
+        rid = "antipattern/live/%s/%s/has-readiness-probe" % (name, container)
+        out.append(rule_row(ctx, "no-readiness-probe", rid, bool(spec.get("readinessProbe")),
+                            "the live container declares a readiness probe"
+                            if spec.get("readinessProbe") else
+                            "the live container has no readiness probe"))
+    return out
+
+
+def check_service_selectors(ctx, rendered, docs):
+    """A Service whose selector matches no rendered pod template sends traffic nowhere."""
+    out = []
+    for doc in docs:
+        if doc.get("kind") != "Service":
+            continue
+        name = (doc.get("metadata") or {}).get("name")
+        selector = ((doc.get("spec") or {}).get("selector")) or {}
+        rid = "antipattern/service/%s/selector-matches-a-workload" % name
+        if not selector:
+            out.append(rule_row(ctx, "service-selects-nothing", rid, True,
+                                "the Service declares no selector, so it points at endpoints managed "
+                                "by hand and there is nothing to match"))
+            continue
+        matches = [key for key, item in rendered.items()
+                   if all(str(item["labels"].get(k)) == str(v) for k, v in selector.items())]
+        out.append(rule_row(ctx, "service-selects-nothing", rid, bool(matches),
+                            "the selector matches workload(s) %s" % ", ".join(sorted(matches))
+                            if matches else
+                            "no pod template this chart renders carries the Service's selector %s"
+                            % selector))
+    return out
+
+CHECKS = [("health", check_health), ("anti-patterns", check_anti_patterns)]
 
 
 # ------------------------------------------------------------------------------------------ run
@@ -231,6 +385,11 @@ def cmd_check(args):
         print("production: ERROR (the policy could not be read: %s)" % exc)
         return EXIT_ERROR
     try:
+        rules = rule_severities(policy)
+    except RuleError as exc:
+        print("production: ERROR (the policy's anti-pattern block is malformed: %s)" % exc)
+        return EXIT_ERROR
+    try:
         docs = verify.load_manifests(args.chart, args.sets, args.manifests, args.values)
     except SourceError as exc:
         print("production: INDETERMINATE (nothing was checked: %s)" % exc)
@@ -256,6 +415,7 @@ def cmd_check(args):
            "now": now, "window_start": now - timedelta(minutes=args.window_minutes),
            "argocd_app": args.argocd_app, "argocd_namespace": args.argocd_namespace,
            "ttl_minutes": args.ttl, "stamps": stamps,
+           "rules": rules,
            "freshness": args.freshness or policy.get("healthFreshnessSeconds")
            or DEFAULT_FRESHNESS_SECONDS}
 

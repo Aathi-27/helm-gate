@@ -61,9 +61,11 @@ kind: Deployment
 metadata:
   name: helm-gate-web
 spec:
-  replicas: 1
+  replicas: 2
   template:
     metadata:
+      labels:
+        app: helm-gate-web
       annotations:
         helm-gate/workload: web
     spec:
@@ -74,6 +76,10 @@ spec:
             httpGet:
               path: /healthz
               port: 8080
+          resources:
+            limits:
+              cpu: 200m
+              memory: 128Mi
           ports:
             - containerPort: 8080
         - name: exporter
@@ -82,6 +88,10 @@ spec:
             httpGet:
               path: /metrics
               port: 9113
+          resources:
+            limits:
+              cpu: 100m
+              memory: 64Mi
           ports:
             - containerPort: 9113
 ---
@@ -101,9 +111,11 @@ kind: Deployment
 metadata:
   name: helm-gate-worker
 spec:
-  replicas: 1
+  replicas: 2
   template:
     metadata:
+      labels:
+        app: helm-gate-worker
       annotations:
         helm-gate/workload: worker
     spec:
@@ -113,10 +125,16 @@ spec:
           readinessProbe:
             exec:
               command: ["true"]
+          resources:
+            limits:
+              cpu: 100m
+              memory: 64Mi
 """
 
 WEB = "helm-gate-web-7d9f9c-x2k4p"
+WEB2 = "helm-gate-web-7d9f9c-b8v7q"
 WORKER = "helm-gate-worker-6b7c8d-m3n2p"
+WORKER2 = "helm-gate-worker-6b7c8d-r4t9w"
 WEB_IMAGES = {"web": "nginx:1.27.0", "exporter": "nginx/nginx-prometheus-exporter:1.3.0"}
 WORKER_IMAGES = {"worker": "busybox:1.36"}
 
@@ -140,8 +158,14 @@ class Base(unittest.TestCase):
         self.platform.endpoints = {"helm-gate-web": {"subsets": [{"addresses": [{"ip": "10.0.0.7"}]}]}}
 
     def build_pods(self):
-        self.platform.pods = [pod(WEB, "web", images=WEB_IMAGES),
-                              pod(WORKER, "worker", images=WORKER_IMAGES)]
+        pods = [pod(WEB, "web", images=WEB_IMAGES), pod(WEB2, "web", images=WEB_IMAGES),
+                pod(WORKER, "worker", images=WORKER_IMAGES),
+                pod(WORKER2, "worker", images=WORKER_IMAGES)]
+        for item in pods:
+            for container in item["spec"]["containers"]:
+                container["resources"] = {"limits": {"cpu": "100m", "memory": "64Mi"}}
+                container["readinessProbe"] = {"httpGet": {"path": "/healthz", "port": 8080}}
+        self.platform.pods = pods
 
     def tearDown(self):
         self.platform.stop()
@@ -162,6 +186,14 @@ class Base(unittest.TestCase):
                 "--k8s-api", self.platform.base, "--metrics-url", self.platform.base,
                 "--wait", "0", "--verdict-dir", os.path.join(self.tmp, "verdicts")]
         return subprocess.run(argv + list(extra), capture_output=True, text=True)
+
+    def append_policy(self, text):
+        with open(self.policy, "a", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def write_manifests(self, text):
+        with open(self.manifests, "w", encoding="utf-8") as handle:
+            handle.write(text)
 
     def write_chart(self, values_text, manifests_text=None):
         with open(os.path.join(self.chart, "values.yaml"), "w", encoding="utf-8") as handle:
@@ -263,7 +295,7 @@ class Health(Base):
             handle.write(MANIFESTS.replace("""metadata:
   name: helm-gate-web
 spec:
-  replicas: 1""", """metadata:
+  replicas: 2""", """metadata:
   name: helm-gate-web
 spec:
   replicas: 3"""))
@@ -285,6 +317,106 @@ spec:
         result = self.run_production()
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("the pods could not be read", result.stdout)
+
+
+class AntiPatterns(Base):
+    """One test per rule, so a rule that is removed fails a test that names it."""
+
+    def test_a_single_replica_in_production_fails(self):
+        self.write_manifests(MANIFESTS.replace("""metadata:
+  name: helm-gate-web
+spec:
+  replicas: 2""", """metadata:
+  name: helm-gate-web
+spec:
+  replicas: 1"""))
+        self.platform.pods = [self.platform.pods[0]] + self.platform.pods[2:]
+        result = self.run_production()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("MISS antipattern/web/single-replica", result.stdout)
+        self.assertIn("one lost node", result.stdout)
+
+    def test_a_container_without_resource_limits_fails(self):
+        self.write_manifests(MANIFESTS.replace("""          resources:
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          ports:
+            - containerPort: 9113""", """          ports:
+            - containerPort: 9113"""))
+        result = self.run_production()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("MISS antipattern/web/exporter/has-resource-limits", result.stdout)
+        self.assertIn("no cpu or memory limit", result.stdout)
+
+    def test_a_container_without_a_readiness_probe_fails(self):
+        self.write_manifests(MANIFESTS.replace("""          readinessProbe:
+            exec:
+              command: ["true"]
+""", ""))
+        result = self.run_production()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("MISS antipattern/worker/worker/has-readiness-probe", result.stdout)
+
+    def test_a_latest_tag_fails(self):
+        self.write_manifests(MANIFESTS.replace("image: nginx:1.27.0", "image: nginx:latest"))
+        result = self.run_production()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("MISS antipattern/web/web/image-is-not-a-floating-tag", result.stdout)
+        self.assertIn("an unpinned or latest tag", result.stdout)
+
+    def test_an_image_pinned_by_digest_is_accepted(self):
+        digest = "@sha256:" + "a" * 64
+        self.write_manifests(MANIFESTS.replace("image: nginx:1.27.0", "image: nginx" + digest))
+        self.platform.pods[0]["spec"]["containers"][0]["image"] = "nginx" + digest
+        self.platform.pods[1]["spec"]["containers"][0]["image"] = "nginx" + digest
+        result = self.run_production()
+        self.assertIn("ok   antipattern/web/web/image-is-not-a-floating-tag", result.stdout)
+
+    def test_a_service_whose_selector_matches_nothing_fails(self):
+        self.write_manifests(MANIFESTS.replace("""  selector:
+    app: helm-gate-web
+""", """  selector:
+    app: nothing-renders-this
+"""))
+        result = self.run_production()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("MISS antipattern/service/helm-gate-web/selector-matches-a-workload", result.stdout)
+
+    def test_a_live_container_without_limits_fails_even_when_the_render_has_them(self):
+        """The render is a promise; the pod spec is what runs."""
+        del self.platform.pods[0]["spec"]["containers"][0]["resources"]
+        result = self.run_production()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("MISS antipattern/live/web/web/has-resource-limits", result.stdout)
+        self.assertIn("ok   antipattern/web/web/has-resource-limits", result.stdout)
+
+    def test_an_advisory_rule_does_not_fail_the_run(self):
+        self.write_manifests(MANIFESTS.replace("""metadata:
+  name: helm-gate-web
+spec:
+  replicas: 2""", """metadata:
+  name: helm-gate-web
+spec:
+  replicas: 1"""))
+        self.platform.pods = [self.platform.pods[0]] + self.platform.pods[2:]
+        self.append_policy("production:\n  antiPatterns:\n    single-replica: advisory\n")
+        result = self.run_production()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("n/r  antipattern/web/single-replica", result.stdout)
+        self.assertIn("advisory (single-replica)", result.stdout)
+
+    def test_a_policy_naming_a_rule_that_does_not_exist_is_an_error(self):
+        self.append_policy("production:\n  antiPatterns:\n    no-such-rule: fail\n")
+        result = self.run_production()
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("rule(s) that do not exist", result.stdout)
+
+    def test_a_policy_with_an_unknown_severity_is_an_error(self):
+        self.append_policy("production:\n  antiPatterns:\n    single-replica: warn\n")
+        result = self.run_production()
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("not fail or advisory", result.stdout)
 
 
 if __name__ == "__main__":

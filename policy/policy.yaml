@@ -49,3 +49,17 @@ exemptions:
     owner: platform-team
     reason: "the demo's stock image writes no application log of its own and serves no metrics endpoint"
     expires: "2027-06-30"
+
+# The production stage's own decisions. Omitted entirely, every anti-pattern rule is a FAIL. Each
+# name here is one rule in verifier/production.py; a name that does not exist, or a severity that
+# is not fail or advisory, is an ERROR rather than a rule that silently stops being checked.
+# production:
+#   antiPatterns:
+#     single-replica: advisory      # the demo chart runs one replica per workload
+#     no-resource-limits: fail
+#     floating-tag: fail
+#     no-readiness-probe: fail
+#     service-selects-nothing: fail
+
+# How old a health sample may be, in seconds, before production stops calling it a signal.
+# healthFreshnessSeconds: 300
