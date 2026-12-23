@@ -14,6 +14,7 @@ import hashlib
 import json
 import re
 import threading
+import time
 import urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -102,7 +103,10 @@ class FakePlatform:
         self.rules = []
         self.logs = []
         self.application = None
+        self.endpoints = {}             # service name -> Endpoints object, 404 when absent
         self.query_value = 1.0          # default answer for any PromQL query
+        self.query_timestamp = None     # fixed sample time, so staleness can be tested
+        self.query_zero_is_a_sample = False   # a store that returns a 0 sample, not an absence
         self.query_override = None      # callable(expr) -> float or None
         # The metrics these stores actually hold. A query for any other metric answers nothing,
         # the way a real store answers a metric nobody exports, so a contract that names a metric
@@ -168,6 +172,11 @@ class FakePlatform:
 
                 if path.endswith("/pods"):
                     return self._send(200, json.dumps({"items": platform.next_pods()}))
+                if "/endpoints/" in path:
+                    name = path.rsplit("/", 1)[-1]
+                    if name not in platform.endpoints:
+                        return self._send(404, json.dumps({"message": "not found"}))
+                    return self._send(200, json.dumps(platform.endpoints[name]))
                 if "/applications/" in path:
                     if platform.application is None:
                         return self._send(404, json.dumps({"message": "not found"}))
@@ -182,8 +191,9 @@ class FakePlatform:
                     expr = (params.get("query") or [""])[0]
                     value = platform.answer(expr)
                     result = []
-                    if value:
-                        result = [{"metric": {"__name__": "up"}, "value": [0, str(value)]}]
+                    if value or (value == 0.0 and platform.query_zero_is_a_sample):
+                        result = [{"metric": {"__name__": "up"},
+                                   "value": [platform.query_timestamp if platform.query_timestamp else time.time(), str(value)]}]
                     return self._send(200, json.dumps(
                         {"status": "success", "data": {"resultType": "vector", "result": result}}))
                 if path == "/select/logsql/query":

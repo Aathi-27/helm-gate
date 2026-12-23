@@ -373,6 +373,8 @@ def load_policy(path, source="platform"):
         "namespacePerRelease": bool(raw.get("namespacePerRelease", True)),
         "collectors": raw.get("collectors") or {},
         "logRetentionHours": raw.get("logRetentionHours"),
+        # How old a health sample may be before production stops calling it a signal.
+        "healthFreshnessSeconds": raw.get("healthFreshnessSeconds"),
         "exemptions": exemptions,
         "source": source,
     }
