@@ -66,6 +66,9 @@ data:
             target_label: namespace
           - source_labels: [__meta_kubernetes_pod_name]
             target_label: pod
+          # the pod's UID, so a series belongs to one replica and not to a reused pod name
+          - source_labels: [__meta_kubernetes_pod_uid]
+            target_label: uid
       - job_name: blackbox-healthz
         metrics_path: /probe
         params:

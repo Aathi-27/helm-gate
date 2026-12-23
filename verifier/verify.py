@@ -41,6 +41,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -63,8 +64,22 @@ VERDICT_FAIL = "FAIL"
 VERDICT_INDETERMINATE = "INDETERMINATE"
 
 CLASSES = ("vmLogs", "applicationLogs", "vmMetrics", "podMetrics", "applicationMetrics")
+
+# The keys each block may carry. Anything else is a typo or a block nobody implemented, and a
+# verifier that ignored it would check less than the chart says.
+CLASS_FIELDS = {
+    "vmLogs": {"collector"},
+    "vmMetrics": {"collector"},
+    "podMetrics": {"collector"},
+    "applicationLogs": {"source", "startupLine", "mountPath", "sink"},
+    "applicationMetrics": {"portRef", "path", "interval", "sink", "job"},
+}
+EXPORTER_FIELDS = {"name", "container", "portRef", "upstreamPortRef", "successMetric"}
+EXTRA_FIELDS = {"name", "kind", "rule", "probeJob", "probeMetric", "targetRef"}
 WORKLOAD_KINDS = ("Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job")
 ANNOTATION = "helm-gate/workload"
+ANNOTATION_CONTRACT = "helm-gate/contract-hash"
+ANNOTATION_CONFIG = "helm-gate/config-checksum"
 
 # A verdict is a point-in-time statement, so it carries the window it was taken in.
 DEFAULT_TTL_MINUTES = 60
@@ -106,12 +121,85 @@ def lookup(values, dotted):
     return node
 
 
+def dependencies_of(chart_dir):
+    """The dependency charts this chart declares, by name."""
+    path = os.path.join(chart_dir, "Chart.yaml")
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as handle:
+        chart = yaml.safe_load(handle) or {}
+    return [d.get("name") for d in chart.get("dependencies") or [] if d.get("name")]
+
+
+def dependency_values(chart_dir, name, parent_values):
+    """What a dependency's templates see as .Values: its own values.yaml, the parent's block for it
+    merged over that, and the parent's global. Helm injects global even when it is empty, so the
+    same tree has to be rebuilt here or the two sides hash different bytes.
+    """
+    path = os.path.join(chart_dir, "charts", name, "values.yaml")
+    base = {}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as handle:
+            base = yaml.safe_load(handle) or {}
+    merged = deep_merge(base, parent_values.get(name) or {})
+    merged["global"] = deep_merge(base.get("global") or {}, parent_values.get("global") or {})
+    return merged
+
+
+def chart_inputs(chart_dir, overrides=()):
+    """The release's values, and per workload the two trees its chart stamps onto its pods.
+
+    Each chart owns the contract of the workloads it renders and stamps a hash of its own contract
+    and of its own values. A workload's stamp therefore has to be recomputed from the values of the
+    chart that rendered it, not from the root chart's values, or a dependency's pods would be
+    judged against a tree they were never rendered from.
+    """
+    values = values_of(chart_dir, overrides)
+    dependencies = dependencies_of(chart_dir)
+    for dependency in dependencies:
+        values[dependency] = dependency_values(chart_dir, dependency, values)
+    sources = {}
+    contract = values.get("contract") if isinstance(values.get("contract"), dict) else {}
+    workloads = dict(contract.get("workloads") or {}) if isinstance(contract.get("workloads"), dict) else {}
+    for name in workloads:
+        sources[name] = {"contract": contract,
+                         "config": {k: v for k, v in values.items() if k != "contract"}}
+    for dependency in dependencies:
+        dep_values = values.get(dependency) or {}
+        dep_contract = dep_values.get("contract")
+        if not isinstance(dep_contract, dict):
+            continue
+        for name, block in (dep_contract.get("workloads") or {}).items():
+            workloads[name] = block
+            sources[name] = {"contract": dep_contract,
+                             "config": {k: v for k, v in dep_values.items() if k != "contract"}}
+    merged = dict(values)
+    merged["contract"] = dict(contract)
+    merged["contract"]["workloads"] = workloads
+    return merged, sources
+
+
 def canonical(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"))
 
 
 def digest_of(obj):
     return "sha256:" + hashlib.sha256(canonical(obj).encode("utf-8")).hexdigest()
+
+
+def go_json(obj):
+    """The form the chart and the verifier both hash: Go's json.Marshal, which the templates reach
+    through toJson. Keys sorted, no spaces, and Go's HTML escaping. A chart that stamps
+    `toJson | sha256sum` and a verifier that hashed any other way would disagree on every run, so
+    the two are pinned together here and in tests/test_verifier.py.
+    """
+    text = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
+def checksum_of(obj):
+    """The value a template stamps with `sha256sum`: bare lowercase hex, no prefix."""
+    return hashlib.sha256(go_json(obj).encode("utf-8")).hexdigest()
 
 
 # ------------------------------------------------------------------------------------- contract
@@ -170,6 +258,10 @@ def validate_class(workload, klass, spec, values):
         if not str(spec.get("reason") or "").strip():
             raise ContractError("contract.workloads.%s.%s is exempt without a reason" % (workload, klass))
         return {"exempt": True, "reason": spec["reason"]}
+    unknown = set(spec) - CLASS_FIELDS[klass]
+    if unknown:
+        raise ContractError("contract.workloads.%s.%s has unknown key(s): %s"
+                            % (workload, klass, ", ".join(sorted(unknown))))
     if klass in ("vmLogs", "vmMetrics", "podMetrics"):
         if not str(spec.get("collector") or "").strip():
             raise ContractError("contract.workloads.%s.%s.collector is mandatory" % (workload, klass))
@@ -206,6 +298,10 @@ def validate_exporter(workload, index, spec, values):
         if not str(spec.get(field) or "").strip():
             raise ContractError("contract.workloads.%s.exporters[%d].%s is mandatory"
                                 % (workload, index, field))
+    unknown = set(spec) - EXPORTER_FIELDS
+    if unknown:
+        raise ContractError("contract.workloads.%s.exporters[%d] has unknown key(s): %s"
+                            % (workload, index, ", ".join(sorted(unknown))))
     port = resolve_ref(values, spec.get("portRef"))
     if port is None:
         raise ContractError("contract.workloads.%s.exporters[%d].portRef %r does not resolve"
@@ -220,6 +316,13 @@ def validate_extra(workload, index, spec, values):
     if not str(spec.get("name") or "").strip():
         raise ContractError("contract.workloads.%s.extraMonitoring[%d].name is mandatory"
                             % (workload, index))
+    unknown = set(spec) - EXTRA_FIELDS
+    if unknown:
+        raise ContractError("contract.workloads.%s.extraMonitoring[%d] has unknown key(s): %s"
+                            % (workload, index, ", ".join(sorted(unknown))))
+    if not spec.get("rule") and not spec.get("probeJob"):
+        raise ContractError("contract.workloads.%s.extraMonitoring[%d] names neither a rule nor a "
+                            "probeJob, so it checks nothing" % (workload, index))
     return {"name": spec["name"], "kind": spec.get("kind"), "rule": spec.get("rule"),
             "probeJob": spec.get("probeJob"), "probeMetric": spec.get("probeMetric") or "probe_success"}
 
@@ -306,7 +409,7 @@ def helm_binary():
     return None
 
 
-def load_manifests(chart_dir, sets=(), manifests=None):
+def load_manifests(chart_dir, sets=(), manifests=None, values_files=()):
     """The objects the release should consist of, rendered from the chart or read from a file.
 
     The verifier renders the synced revision itself instead of trusting anything the chart stamped:
@@ -320,6 +423,8 @@ def load_manifests(chart_dir, sets=(), manifests=None):
         raise SourceError("helm is not on PATH and no --manifests file was given, so the release "
                           "could not be rendered")
     argv = [helm, "template", "release", chart_dir]
+    for item in values_files:
+        argv += ["-f", item]
     for item in sets:
         argv += ["--set", item]
     completed = subprocess.run(argv, capture_output=True, text=True)
@@ -347,6 +452,7 @@ def rendered_workloads(docs):
         out[key] = {"kind": doc.get("kind"), "name": (doc.get("metadata") or {}).get("name"),
                     "replicas": (doc.get("spec") or {}).get("replicas", 1),
                     "containers": {c.get("name"): c for c in (template.get("spec") or {}).get("containers") or []},
+                    "volumes": (template.get("spec") or {}).get("volumes") or [],
                     "labels": (template.get("metadata") or {}).get("labels") or {}}
     return out
 
@@ -410,7 +516,12 @@ class Metrics:
 
     def targets(self):
         data = self.http.get("/api/v1/targets")
-        active = (((data or {}).get("data") or {}).get("activeTargets")) or []
+        if not isinstance(data, dict) or data.get("status") != "success":
+            raise SourceError("the metrics store answered the target list with something that is "
+                              "not a success result: %r" % (data if isinstance(data, dict) else str(data)[:120]))
+        active = (data.get("data") or {}).get("activeTargets")
+        if not isinstance(active, list):
+            raise SourceError("the metrics store's target list carries no activeTargets list")
         return active
 
     def query(self, expr):
@@ -421,7 +532,10 @@ class Metrics:
 
     def rules(self):
         data = self.http.get("/api/v1/rules")
-        groups = (((data or {}).get("data") or {}).get("groups")) or []
+        if not isinstance(data, dict) or data.get("status") != "success":
+            raise SourceError("the metrics store answered the rule list with something that is not "
+                              "a success result: %r" % (data if isinstance(data, dict) else str(data)[:120]))
+        groups = (data.get("data") or {}).get("groups") or []
         names = []
         for group in groups:
             for rule in group.get("rules") or []:
@@ -435,7 +549,8 @@ class Logs:
     def __init__(self, base, token=None, timeout=10, fields=None):
         self.http = Http(base, token, timeout)
         self.fields = fields or {"node": "node_name", "pod": "pod", "namespace": "namespace",
-                                 "container": "container", "file": "file", "message": "_msg"}
+                                 "container": "container", "file": "file", "message": "_msg",
+                                 "uid": "pod_uid"}
 
     def query(self, expr, start, end, limit=5):
         data = self.http.get("/select/logsql/query",
@@ -448,9 +563,15 @@ class Logs:
             if not line:
                 continue
             try:
-                lines.append(json.loads(line))
+                record = json.loads(line)
             except ValueError:
-                lines.append({"_raw": line})
+                raise SourceError("the log store answered with a line that is not JSON (%r): a proxy "
+                                  "page, a login page or an error message returned with HTTP 200 is "
+                                  "not log evidence" % line[:80])
+            if not isinstance(record, dict) or self.fields["message"] not in record:
+                raise SourceError("the log store answered with JSON that is not a log record (%r)"
+                                  % line[:80])
+            lines.append(record)
         return lines
 
 
@@ -470,8 +591,12 @@ class Sources:
         self._targets = None
         self._rules = None
 
-    def pods(self, namespace):
-        if namespace not in self._pods:
+    def pods(self, namespace, refresh=False):
+        """The namespace's pods. refresh re-reads them, which the rollout window needs: a cached
+        list is the first snapshot, and a pod that becomes Ready during the window would never be
+        seen. Every other read stays cached, so one run makes one read per source.
+        """
+        if refresh or namespace not in self._pods:
             if not self.k8s:
                 raise SourceError("no Kubernetes API address is configured")
             self._pods[namespace] = self.k8s.pods(namespace)
@@ -502,23 +627,35 @@ class Sources:
         return self.logs.query(expr, start, end)
 
 
-def live_pods(sources, namespace):
+def image_digest(image_id):
+    """The digest the kubelet reports for a running image, out of its docker-pullable:// ref."""
+    match = re.search(r"@(sha256:[0-9a-f]{64})", str(image_id or ""))
+    return match.group(1) if match else None
+
+
+def live_pods(sources, namespace, refresh=False):
     """Normalise the pods into what the checks need, and nothing else."""
     out = []
-    for item in sources.pods(namespace):
+    for item in sources.pods(namespace, refresh=refresh):
         meta = item.get("metadata") or {}
         spec = item.get("spec") or {}
         status = item.get("status") or {}
         conditions = {c.get("type"): c.get("status") for c in status.get("conditions") or []}
         containers = {c.get("name"): c for c in spec.get("containers") or []}
+        statuses = {c.get("name"): c for c in status.get("containerStatuses") or []}
+        owners = [(o.get("kind"), o.get("name")) for o in meta.get("ownerReferences") or []]
         ready = conditions.get("Ready") == "True"
         out.append({
             "name": meta.get("name"),
             "uid": meta.get("uid"),
             "node": spec.get("nodeName"),
             "workload": (meta.get("annotations") or {}).get(ANNOTATION),
-            "owners": [o.get("kind") for o in meta.get("ownerReferences") or []],
+            "annotations": meta.get("annotations") or {},
+            "owner": owners[0] if owners else None,
+            "owners": [kind for kind, _ in owners],
             "images": {name: c.get("image") for name, c in containers.items()},
+            "digests": {name: image_digest((statuses.get(name) or {}).get("imageID"))
+                        for name in containers},
             "containers": list(containers),
             "ports": {name: [p.get("containerPort") for p in c.get("ports") or []]
                       for name, c in containers.items()},
@@ -574,6 +711,19 @@ def series_value(rows):
     return None
 
 
+def series_values(rows):
+    """Every sample a PromQL result carries, as floats. A count of one is not a value of one."""
+    out = []
+    for row in rows or []:
+        value = row.get("value")
+        if isinstance(value, list) and len(value) >= 2:
+            try:
+                out.append(float(value[1]))
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
 def count_query(selector):
     return "count(%s)" % selector
 
@@ -586,9 +736,16 @@ def check_workload(ctx, name, entry, rendered, pods):
     sources = ctx["sources"]
     namespace = ctx["namespace"]
 
+    mandatory = set(policy["mandatory"])
     for klass in entry["missing"]:
-        out.append(miss("contract/%s/%s-is-declared" % (name, klass),
-                        "the contract does not declare %s for this workload" % klass))
+        if klass in mandatory:
+            out.append(miss("contract/%s/%s-is-declared" % (name, klass),
+                            "the contract does not declare %s, which the policy makes mandatory"
+                            % klass))
+        else:
+            out.append(result("contract/%s/%s-is-declared" % (name, klass), True,
+                              "not declared, and the policy does not make %s mandatory" % klass,
+                              advisory=True))
     if name not in rendered:
         out.append(miss("contract/%s/is-rendered" % name,
                         "the contract declares this workload but the rendered release has no pod "
@@ -596,6 +753,9 @@ def check_workload(ctx, name, entry, rendered, pods):
         return out
 
     out.extend(check_binding(ctx, name, rendered[name], pods))
+    if pods:
+        out.extend(check_replicas(name, rendered[name], pods))
+    out.extend(check_ports(name, entry, rendered[name]))
 
     for klass in CLASSES:
         spec = entry["classes"].get(klass)
@@ -622,11 +782,70 @@ def check_workload(ctx, name, entry, rendered, pods):
     return out
 
 
+def check_replicas(name, rendered, pods):
+    """A workload that declares three replicas is not verified by one pod that happens to be up."""
+    rid = "pods/%s/replica-count" % name
+    if rendered.get("kind") == "DaemonSet":
+        return [result(rid, True, "a DaemonSet's replica count is the node count, not a number the "
+                                  "render fixes", advisory=True)]
+    wanted = rendered.get("replicas")
+    if not isinstance(wanted, int) or isinstance(wanted, bool):
+        wanted = 1
+    ready = len([p for p in pods if p["ready"]])
+    return [result(rid, ready >= wanted,
+                   "%d of the %d declared replica(s) are Ready" % (ready, wanted))]
+
+
+def check_ports(name, entry, rendered):
+    """A portRef that resolves to a number is not a port: a container has to expose it."""
+    out = []
+    exposed = {p.get("containerPort") for c in rendered["containers"].values()
+               for p in c.get("ports") or []}
+    spec = entry["classes"].get("applicationMetrics")
+    if spec and not spec.get("exempt"):
+        rid = "contract/%s/applicationMetrics-port-is-exposed" % name
+        ok = spec["port"] in exposed
+        out.append(result(rid, ok,
+                          "port %s is exposed by a container in the render" % spec["port"] if ok
+                          else "the contract names port %s but no container in the render exposes it "
+                               "(rendered: %s)" % (spec["port"], sorted(p for p in exposed if p is not None))))
+    for exporter in entry["exporters"]:
+        rid = "contract/%s/exporters/%s-port-is-exposed" % (name, exporter["name"])
+        container = rendered["containers"].get(exporter["container"]) or {}
+        ports = {p.get("containerPort") for p in container.get("ports") or []}
+        ok = exporter["port"] in ports
+        out.append(result(rid, ok,
+                          "container %s exposes port %s" % (exporter["container"], exporter["port"])
+                          if ok else
+                          "the exporter's portRef resolves to %s, which container %s does not expose "
+                          "(rendered: %s)" % (exporter["port"], exporter["container"],
+                                              sorted(p for p in ports if p is not None))))
+    return out
+
+
+def binding_stamp(name, pod, slug, annotation, expected, what):
+    """A pod that carries the stamp of another contract or another configuration is not this
+    release, and a mismatch says so without blaming the app: it is INDETERMINATE, not FAIL."""
+    rid = "binding/%s/%s/%s-matches" % (name, pod["name"], slug)
+    have = str(pod["annotations"].get(annotation) or "")
+    if not expected:
+        return [unknown(rid, "the verifier could not compute the expected %s for this workload" % slug)]
+    if not have:
+        return [unknown(rid, "the pod carries no %s annotation, so nothing binds it to %s"
+                        % (annotation, what))]
+    if have != expected:
+        return [unknown(rid, "the pod's %s is %s, not the %s this release renders for %s: the pod was "
+                             "rendered from a different one"
+                        % (annotation, have[:19], expected[:19], what))]
+    return [result(rid, True, "the pod carries the %s this release renders for %s" % (slug, what))]
+
+
 def check_binding(ctx, name, rendered, pods):
     """The pods have to be the release that was rendered, not merely look like it."""
     out = []
     binding = ctx["policy"]["imageBinding"]
     wanted = {c: str((spec or {}).get("image") or "") for c, spec in rendered["containers"].items()}
+    stamp = (ctx.get("stamps") or {}).get(name) or {}
     for pod in pods:
         rid = "pods/%s/%s/is-ready" % (name, pod["name"])
         out.append(result(rid, pod["ready"], "the pod is Ready" if pod["ready"]
@@ -636,12 +855,14 @@ def check_binding(ctx, name, rendered, pods):
         diffs = ["%s: rendered %r, running %r" % (c, wanted[c], have.get(c))
                  for c in wanted if have.get(c) != wanted[c]]
         extra = [c for c in have if c not in wanted]
-        ok = not diffs and not extra
-        out.append(result(rid, ok,
-                          "the running containers match the render" if ok
-                          else "the running pod differs from the render: "
+        if diffs or extra:
+            out.append(unknown(rid, "the running pod differs from the render: "
                                + "; ".join(diffs + (["containers not in the render: %s" % ", ".join(extra)]
-                                                    if extra else []))))
+                                                    if extra else []))
+                               + ". A pod that differs from the render is not provably the release "
+                                 "that was verified, so this is not a verdict on the app"))
+        else:
+            out.append(result(rid, True, "the running containers match the render"))
         rid = "binding/%s/%s/image-is-pinned-by-digest" % (name, pod["name"])
         refs = [r for r in have.values() if r]
         if binding == "digest":
@@ -653,6 +874,10 @@ def check_binding(ctx, name, rendered, pods):
         else:
             out.append(result(rid, True, "not required: the policy compares tags, not digests",
                               advisory=True))
+        out.extend(binding_stamp(name, pod, "contract-hash", ANNOTATION_CONTRACT,
+                                 stamp.get("contract"), "this workload's contract"))
+        out.extend(binding_stamp(name, pod, "config-checksum", ANNOTATION_CONFIG,
+                                 stamp.get("config"), "this chart's values"))
     return out
 
 
@@ -722,9 +947,14 @@ def check_application_logs(ctx, name, spec, rendered, pods):
         if stale:
             out.append(unknown(rid, stale))
             continue
+        if not pod["uid"]:
+            out.append(unknown(rid, "the pod has no UID, so a line from another replica of the same "
+                                    "name could satisfy this requirement"))
+            continue
         expr = " AND ".join([
             log_query(fields["namespace"], ctx["namespace"]),
             log_query(fields["pod"], pod["name"]),
+            log_query(fields["uid"], pod["uid"]),
             log_query(fields["message"], spec["startupLine"]),
         ])
         if spec["source"] == "file":
@@ -763,16 +993,35 @@ def check_vm_metrics(ctx, name, spec, rendered, pods):
             targets = [t for t in ctx["sources"].targets()
                        if target_labels(t).get("job") == job
                        and str(target_labels(t).get(node_label, "")).split(":")[0] == pod["node"]]
-            up = [t for t in targets if t.get("health") == "up"]
-            samples = ctx["sources"].query(count_query('{job="%s", %s=~"%s.*"}' % (job, node_label, pod["node"])))
         except SourceError as exc:
             out.append(unknown(rid, "the metrics store could not be read: %s" % exc))
             continue
-        ok = bool(up) and (series_value(samples) or 0) > 0
+        if not targets:
+            out.append(miss(rid, "no target in job %s is for node %s" % (job, pod["node"])))
+            continue
+        up = [t for t in targets if t.get("health") == "up"]
+        if not up:
+            out.append(miss(rid, "the target for node %s in job %s is %s"
+                            % (pod["node"], job, targets[0].get("health"))))
+            continue
+        instance = target_labels(up[0]).get(node_label)
+        if not instance:
+            out.append(unknown(rid, "the target for node %s carries no %s label, so its samples cannot "
+                                    "be asked for" % (pod["node"], node_label)))
+            continue
+        try:
+            samples = ctx["sources"].query('scrape_samples_scraped{job="%s", %s="%s"}'
+                                           % (job, node_label, instance))
+        except SourceError as exc:
+            out.append(unknown(rid, "the metrics store could not be read: %s" % exc))
+            continue
+        value = series_value(samples) or 0
+        ok = value > 0
         out.append(result(rid, ok,
-                          "node exporter's target for node %s is up and has samples" % pod["node"]
-                          if ok else
-                          "no up target with samples for node %s in job %s" % (pod["node"], job)))
+                          "node exporter's target for node %s is up and has %d sample(s) scraped"
+                          % (pod["node"], int(value)) if ok else
+                          "the target for node %s is up but the store holds no scraped samples for it: "
+                          "an up series is not a sample" % pod["node"]))
     return out
 
 
@@ -831,8 +1080,33 @@ def check_application_metrics(ctx, name, spec, rendered, pods):
         out.append(result(rid, bool(up),
                           "the target for this pod is up, on port %s at %s" % (spec["port"], spec["path"])
                           if up else "the target for this pod is %s" % (up or matching)[0].get("health")))
+        labels = target_labels((up or matching)[0])
+        job, instance = labels.get("job"), labels.get("instance")
+
+        rid_samples = "metrics/%s/%s/application-metrics-samples" % (name, pod["name"])
+        if not job or not instance:
+            out.append(unknown(rid_samples, "the scrape target carries no job or instance label, so "
+                                            "the samples it scraped cannot be asked for"))
+        else:
+            try:
+                rows = ctx["sources"].query('scrape_samples_scraped{job="%s", instance="%s"}'
+                                            % (job, instance))
+            except SourceError as exc:
+                out.append(unknown(rid_samples, "the metrics store could not be read: %s" % exc))
+            else:
+                value = series_value(rows) or 0
+                out.append(result(rid_samples, value > 0,
+                                  "%d sample(s) scraped from this pod's target" % int(value) if value > 0
+                                  else "the target is up but the store holds no scraped samples for "
+                                       "it, and up alone is not an application metric"))
+
         rid_series = "metrics/%s/%s/application-metrics-have-series" % (name, pod["name"])
-        selector = '{namespace="%s", pod="%s", __name__!=""}' % (ctx["namespace"], pod["name"])
+        if not pod["uid"] or labels.get("uid") != pod["uid"]:
+            out.append(unknown(rid_series, "the scrape target does not carry this pod's UID (%s), so "
+                                           "its series cannot be told apart from another replica's"
+                            % pod["uid"]))
+            continue
+        selector = '{job="%s", uid="%s"}' % (job, pod["uid"])
         try:
             rows = ctx["sources"].query(count_query(selector))
         except SourceError as exc:
@@ -840,8 +1114,8 @@ def check_application_metrics(ctx, name, spec, rendered, pods):
             continue
         ok = (series_value(rows) or 0) > 0
         out.append(result(rid_series, ok,
-                          "the store holds series scraped from this pod" if ok
-                          else "the store holds no series for this pod"))
+                          "the store holds series scraped from this pod's UID" if ok
+                          else "the store holds no series for this pod's UID %s" % pod["uid"]))
     return out
 
 
@@ -867,17 +1141,24 @@ def check_exporter(ctx, name, exporter, rendered, pods):
                           "container %s is in the live pod spec" % exporter["container"] if present
                           else "container %s is not in the live pod spec" % exporter["container"]))
         rid_metric = "exporters/%s/%s/%s-success-metric" % (name, exporter["name"], pod["name"])
-        selector = '%s{pod="%s"}' % (exporter["successMetric"], pod["name"])
+        if not pod["uid"]:
+            out.append(unknown(rid_metric, "the pod has no UID, so its exporter's metric cannot be "
+                                           "told apart from another replica's"))
+            continue
+        selector = '%s{namespace="%s", uid="%s"}' % (exporter["successMetric"], ctx["namespace"],
+                                                    pod["uid"])
         try:
-            rows = ctx["sources"].query(count_query(selector))
+            rows = ctx["sources"].query(selector)
         except SourceError as exc:
             out.append(unknown(rid_metric, "the metrics store could not be read: %s" % exc))
             continue
-        ok = (series_value(rows) or 0) > 0
+        values = series_values(rows)
+        ok = bool(values) and all(value == 1 for value in values)
         out.append(result(rid_metric, ok,
-                          "the success metric %s is present for this pod" % exporter["successMetric"]
+                          "the success metric %s reports 1 for this pod" % exporter["successMetric"]
                           if ok else
-                          "the success metric %s is absent for this pod" % exporter["successMetric"]))
+                          "the success metric %s is absent for this pod or does not report 1 (values %r)"
+                          % (exporter["successMetric"], values)))
     return out
 
 
@@ -928,31 +1209,72 @@ def iso(value):
 
 # ------------------------------------------------------------------- the namespace, and the release
 
+def rendered_controllers(rendered):
+    """(kind, name) of every controller this release renders, to the contract key it carries."""
+    return {(item["kind"], item["name"]): key for key, item in rendered.items()}
+
+
+def resolve_controller(pod, controllers):
+    """The contract key of the controller that owns this pod, or None.
+
+    A Deployment's pods are owned by a ReplicaSet named after the Deployment plus a hash, so a
+    ReplicaSet is resolved both ways: by its own name, and by its name with the hash removed. A pod
+    whose chain resolves to nothing is not the release's, and the check says so instead of guessing.
+    """
+    owner = pod.get("owner")
+    if not owner:
+        return None
+    kind, name = owner
+    if not name:
+        return None
+    if (kind, name) in controllers:
+        return controllers[(kind, name)]
+    if kind == "ReplicaSet":
+        stem = name.rsplit("-", 1)[0]
+        for candidate in (("Deployment", stem), ("StatefulSet", stem)):
+            if candidate in controllers:
+                return controllers[candidate]
+    return None
+
+
+def describe_owner(pod):
+    owner = pod.get("owner")
+    if not owner:
+        return "no controller"
+    return "%s/%s" % (owner[0], owner[1])
+
+
 def check_namespace(ctx, contract, rendered, pods):
-    """Every pod in the namespace has to resolve to a workload the chart renders."""
+    """Every pod in the namespace has to resolve, through its controller, to a workload the chart
+    renders. A pod that resolves to nothing makes the namespace unprovable rather than the release
+    wrong: the policy's promise that one release owns the namespace is what has failed.
+    """
     if not ctx["policy"]["namespacePerRelease"]:
         return [unknown("namespace/pods-are-accounted-for",
                         "the policy does not guarantee one release per namespace, so scoping by the "
                         "release's labels would drop exactly the unlabelled pods this check exists for")]
     out = []
+    controllers = rendered_controllers(rendered)
     for pod in pods:
         rid = "namespace/%s/is-accounted-for" % pod["name"]
-        workload = pod["workload"]
-        if not workload:
-            out.append(miss(rid, "the pod carries no %s annotation, so no contract entry covers it"
-                            % ANNOTATION))
-        elif workload not in contract:
+        resolved = resolve_controller(pod, controllers)
+        annotation = pod["workload"]
+        if resolved is None:
+            out.append(unknown(rid, "the pod's controller is %s, which this release does not render, "
+                                    "so this namespace is not provably the release's alone"
+                              % describe_owner(pod)))
+        elif not annotation:
+            out.append(miss(rid, "the pod's controller is the rendered %s but the pod carries no %s "
+                                 "annotation, so no contract entry covers it" % (resolved, ANNOTATION)))
+        elif annotation != resolved:
+            out.append(miss(rid, "the pod is annotated %s=%s but its controller is the rendered %s"
+                            % (ANNOTATION, annotation, resolved)))
+        elif annotation not in contract:
             out.append(miss(rid, "the pod is annotated %s=%s, which no contract entry matches"
-                            % (ANNOTATION, workload)))
-        elif workload not in rendered:
-            out.append(miss(rid, "the pod is annotated %s=%s but the rendered release has no such workload"
-                            % (ANNOTATION, workload)))
-        elif not pod["owners"]:
-            out.append(miss(rid, "the pod has no owner reference, so it does not resolve to a rendered "
-                                 "workload"))
+                            % (ANNOTATION, annotation)))
         else:
             out.append(result(rid, True, "annotated %s=%s, owned by %s"
-                              % (ANNOTATION, workload, ", ".join(pod["owners"]))))
+                              % (ANNOTATION, annotation, describe_owner(pod))))
     return out
 
 
@@ -960,7 +1282,7 @@ def check_release(ctx):
     rid = "release/revision-is-synced"
     if not ctx["argocd_app"]:
         return [result(rid, True, "not checked: no Argo Application was named, so nothing proves the "
-                                  "running pods are this revision", skipped=True)]
+                                  "running pods are this revision", notChecked=True)]
     try:
         app = ctx["sources"].k8s.application(ctx["argocd_namespace"], ctx["argocd_app"])
     except SourceError as exc:
@@ -985,13 +1307,16 @@ def check_release(ctx):
 # ---------------------------------------------------------------------------- the verdict record
 
 def contract_hash(values):
-    return digest_of(values.get("contract"))
+    return "sha256:" + checksum_of(values.get("contract"))
 
 
-def release_key(namespace, release, revision, c_hash, policy_revision, images):
+def release_key(namespace, release, revision, c_hash, policy_revision, digests):
+    """The record is keyed on digests, not on image strings: a tag can be pushed again, and the
+    old PASS would then be read as a verdict on a different image.
+    """
     return digest_of({"namespace": namespace, "release": release, "revision": revision,
                       "contract": c_hash, "policy": policy_revision,
-                      "images": {k: sorted(v) for k, v in images.items()}})
+                      "digests": {k: sorted(v) for k, v in digests.items()}})
 
 
 def record_path(directory, key):
@@ -1007,29 +1332,41 @@ def write_record(directory, record):
     return path
 
 
-def images_of(pods, contract_keys):
-    images = {key: set() for key in contract_keys}
+def digests_of(pods, contract_keys):
+    """What the running pods are, by digest. A pod whose kubelet reported no digest contributes
+    nothing, so a release of tag-only pods cannot be promoted: there is nothing to bind it to.
+    """
+    digests = {key: set() for key in contract_keys}
     for pod in pods:
-        if pod["workload"] in images:
-            for ref in pod["images"].values():
-                if ref:
-                    images[pod["workload"]].add(ref)
-    return {k: sorted(v) for k, v in images.items()}
+        if pod["workload"] in digests:
+            for digest in pod.get("digests", {}).values():
+                if digest:
+                    digests[pod["workload"]].add(digest)
+    return {k: sorted(v) for k, v in digests.items()}
 
 
 # --------------------------------------------------------------------------------------- rollout
 
 def wait_for_pods(sources, namespace, contract, deadline_seconds):
-    """The rollout window: give the pods until the deadline to be ready, then judge anyway."""
+    """The rollout window: give the pods until the deadline to be ready, then judge anyway.
+
+    Each pass re-reads the pod list. A cached list is the first snapshot, so a pod that becomes
+    Ready inside the window would never be seen and the run would judge the snapshot instead of the
+    rollout. The last read error is returned, because a pod list that could not be read is not an
+    empty pod list: it is a requirement nobody could check.
+    """
     deadline = time.time() + max(0, deadline_seconds)
+    error = None
     while True:
         try:
-            pods = live_pods(sources, namespace)
-        except SourceError:
+            pods = live_pods(sources, namespace, refresh=True)
+            error = None
+        except SourceError as exc:
             pods = []
+            error = exc
         keys = {p["workload"] for p in pods if p["ready"]}
         if all(k in keys for k in contract) or time.time() >= deadline:
-            return pods
+            return pods, error
         time.sleep(2)
 
 
@@ -1040,20 +1377,23 @@ def summarise(results):
     failed = [r for r in hard if r["ok"] is False]
     unknown_rows = [r for r in hard if r["ok"] is None]
     skipped = [r for r in hard if r.get("skipped")]
+    not_checked = [r for r in hard if r.get("notChecked")]
     if failed:
         verdict = VERDICT_FAIL
     elif unknown_rows:
         verdict = VERDICT_INDETERMINATE
     else:
         verdict = VERDICT_PASS
+    advisory = [r for r in results if r.get("advisory")]
     return {"verdict": verdict, "hard": hard, "failed": failed, "unknown": unknown_rows,
-            "skipped": skipped}
+            "skipped": skipped, "notChecked": not_checked, "advisory": advisory}
 
 
 def print_report(summary, ctx, record_path_value=None, policy=None):
     verdict = summary["verdict"]
     hard, failed, unknown_rows, skipped = (summary["hard"], summary["failed"],
                                            summary["unknown"], summary["skipped"])
+    not_checked = summary["notChecked"]
     verified = [r for r in hard if r["ok"] is True and not r.get("skipped")]
     if verdict == VERDICT_PASS:
         print("verdict: PASS (%d requirement(s) verified against live evidence, %d exempt)"
@@ -1075,8 +1415,11 @@ def print_report(summary, ctx, record_path_value=None, policy=None):
         else:
             mark = "??"
         print("  %-4s %-*s %s" % (mark, width, item["id"], item["detail"]))
-    print("  %d requirement(s): %d verified, %d exempt (not verified), %d violated, %d unknown"
-          % (len(hard), len(verified), len(skipped), len(failed), len(unknown_rows)))
+    for item in summary.get("advisory") or []:
+        print("  %-4s %-*s %s" % ("n/r", width, item["id"], item["detail"]))
+    print("  %d requirement(s): %d verified, %d exempt (not verified), %d not checked, "
+          "%d violated, %d unknown"
+          % (len(hard), len(verified), len(skipped), len(not_checked), len(failed), len(unknown_rows)))
     print("  release: %s/%s at %s, contract %s, policy %s"
           % (ctx["namespace"], ctx["release"], (ctx["revision"] or "unknown")[:12],
              contract_hash(ctx["values"])[:19], ctx["policy"]["revision"]))
@@ -1114,7 +1457,7 @@ def build_sources(args):
 
 def cmd_check(args):
     try:
-        values = values_of(args.chart, args.values)
+        values, chart_stamps = chart_inputs(args.chart, args.values)
     except (OSError, yaml.YAMLError) as exc:
         print("verdict: ERROR (the chart's values could not be read: %s)" % exc)
         return EXIT_ERROR
@@ -1138,24 +1481,32 @@ def cmd_check(args):
             return EXIT_ERROR
 
     try:
-        docs = load_manifests(args.chart, args.sets, args.manifests)
+        docs = load_manifests(args.chart, args.sets, args.manifests, args.values)
     except SourceError as exc:
         print("verdict: INDETERMINATE (nothing was checked: %s)" % exc)
         return EXIT_INDETERMINATE
 
     sources = build_sources(args)
     try:
-        pods = wait_for_pods(sources, args.namespace, contract, args.wait)
+        pods, pod_error = wait_for_pods(sources, args.namespace, contract, args.wait)
     except SourceError as exc:
         print("verdict: INDETERMINATE (nothing was checked: %s)" % exc)
         return EXIT_INDETERMINATE
+    if pod_error is not None:
+        print("verdict: INDETERMINATE (the pods could not be read, so no requirement about them was "
+              "checked: %s)" % pod_error)
+        return EXIT_INDETERMINATE
+
+    stamps = {name: {"contract": checksum_of(block["contract"]),
+                     "config": checksum_of(block["config"])}
+              for name, block in chart_stamps.items()}
 
     now = datetime.now(timezone.utc)
     ctx = {"values": values, "contract": contract, "policy": policy, "sources": sources,
            "namespace": args.namespace, "release": args.release, "revision": args.revision,
            "now": now, "window_start": now - timedelta(minutes=args.window_minutes),
            "argocd_app": args.argocd_app, "argocd_namespace": args.argocd_namespace,
-           "ttl_minutes": args.ttl}
+           "ttl_minutes": args.ttl, "stamps": stamps}
 
     rendered = rendered_workloads(docs)
     results = []
@@ -1169,22 +1520,24 @@ def cmd_check(args):
     summary = summarise(results)
     record_file = None
     if args.mode == "platform" or args.verdict_dir:
-        images = images_of(pods, contract)
+        digests = digests_of(pods, contract)
         key = release_key(args.namespace, args.release, args.revision or "", contract_hash(values),
-                          policy["revision"], images)
+                          policy["revision"], digests)
         record = {"schema": 1, "key": key, "verdict": summary["verdict"],
                   "writtenAt": iso(now),
                   "expiresAt": iso(now + timedelta(minutes=args.ttl)),
                   "release": {"namespace": args.namespace, "release": args.release,
                               "revision": args.revision, "contract": contract_hash(values),
-                              "policy": policy["revision"], "images": images},
+                              "policy": policy["revision"], "policySource": policy["source"],
+                              "digests": digests},
                   "requirements": [{"id": r["id"], "ok": r["ok"], "detail": r["detail"]}
                                    for r in summary["hard"]]}
         record_file = write_record(args.verdict_dir or "verdicts", record)
 
     if args.json:
         print(json.dumps({"verdict": summary["verdict"],
-                          "requirements": summary["hard"],
+                          "policySource": policy["source"],
+                          "requirements": summary["hard"] + summary.get("advisory", []),
                           "record": record_file,
                           "release": {"namespace": args.namespace, "release": args.release,
                                       "revision": args.revision}}, indent=2, sort_keys=True))
@@ -1204,7 +1557,7 @@ def cmd_check(args):
 def cmd_promotion(args):
     """The check a production promotion reads. No cluster access: it reads the verdict record."""
     try:
-        values = values_of(args.chart, args.values)
+        values, _ = chart_inputs(args.chart, args.values)
     except (OSError, yaml.YAMLError) as exc:
         print("promotion: INDETERMINATE (the chart's values could not be read: %s)" % exc)
         return EXIT_INDETERMINATE
@@ -1217,13 +1570,18 @@ def cmd_promotion(args):
         print("promotion: INDETERMINATE (no --image was given, so the images this promotion would "
               "deploy are unknown and no verdict can be matched to them)")
         return EXIT_INDETERMINATE
-    images = {}
+    digests = {}
     for item in args.image:
         name, _, ref = item.partition("=")
-        images.setdefault(name, []).append(ref)
-    images = {k: sorted(v) for k, v in images.items()}
+        digest = image_digest(ref)
+        if not digest:
+            print("promotion: INDETERMINATE (--image %s names a tag, not a digest, so it cannot be "
+                  "matched to the digests a verdict was taken on)" % item)
+            return EXIT_INDETERMINATE
+        digests.setdefault(name, []).append(digest)
+    digests = {k: sorted(v) for k, v in digests.items()}
     key = release_key(args.namespace, args.release, args.revision or "", contract_hash(values),
-                      policy["revision"], images)
+                      policy["revision"], digests)
     path = record_path(args.verdict_dir, key)
     if not os.path.exists(path):
         print("promotion: INDETERMINATE (no verdict exists for this release: %s)" % path)
@@ -1239,6 +1597,10 @@ def cmd_promotion(args):
     verdict = record.get("verdict")
     print("promotion: %s (%s, taken %s, expires %s)"
           % (verdict, key[:19], record.get("writtenAt"), record.get("expiresAt")))
+    source = (record.get("release") or {}).get("policySource")
+    if source == "app":
+        print("  self-certified: this verdict was taken under a policy from the application's own "
+              "tree, so the app could have written itself the rules it is judged by")
     if verdict == VERDICT_PASS:
         return EXIT_PASS
     if verdict == VERDICT_FAIL:
@@ -1287,7 +1649,8 @@ def build_parser():
     promotion.add_argument("--release", required=True)
     promotion.add_argument("--revision")
     promotion.add_argument("--image", action="append", default=[],
-                           help="workload=image@sha256:..., repeatable, the images production runs")
+                           help="workload=image@sha256:..., repeatable, the images production runs; "
+                                "a tag alone cannot be matched to a verdict")
     promotion.add_argument("--policy", default="policy/policy.yaml")
     promotion.add_argument("--policy-source", choices=("platform", "app"), default="platform")
     promotion.add_argument("--verdict-dir", default="verdicts")

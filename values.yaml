@@ -107,7 +107,7 @@ contract:
           container: exporter
           portRef: app.metrics.exporter.port
           upstreamPortRef: app.ports.http
-          successMetric: nginx_exporter_up
+          successMetric: nginx_up
       extraMonitoring:
         - name: healthz
           kind: blackbox
@@ -115,16 +115,3 @@ contract:
           rule: ShopHealthProbeFailing
           probeJob: blackbox-healthz
           probeMetric: probe_success
-    datastore:
-      vmLogs:
-        collector: fluent-bit
-      applicationLogs:
-        exempt: true
-        reason: "the stock image writes no application log of its own"
-      vmMetrics:
-        collector: node-exporter
-      podMetrics:
-        collector: kube-state-metrics
-      applicationMetrics:
-        exempt: true
-        reason: "no metrics endpoint in the image"

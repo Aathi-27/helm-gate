@@ -12,3 +12,22 @@ requirements:
     kind: volumeMount
     name: data
     mountPath: /data
+
+# What this workload emits, in the subchart's own words. The chart that renders a workload owns its
+# contract, so the pod template can stamp a hash of the block it was actually rendered from: a
+# parent chart cannot hash a dependency's values, and the verifier recomputes both sides from here.
+contract:
+  workloads:
+    datastore:
+      vmLogs:
+        collector: fluent-bit
+      applicationLogs:
+        exempt: true
+        reason: "the stock image writes no application log of its own"
+      vmMetrics:
+        collector: node-exporter
+      podMetrics:
+        collector: kube-state-metrics
+      applicationMetrics:
+        exempt: true
+        reason: "no metrics endpoint in the image"

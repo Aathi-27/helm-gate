@@ -21,26 +21,42 @@ Every check is per replica: each pod's own UID or name has to appear in the evid
 | --- | --- | --- |
 | `vmLogs` | a line from this pod's node, in the log store, since the pod started | nothing ships the node's logs, or the node is not covered |
 | `applicationLogs` | the declared `startupLine` in this pod's own stream, since it started | the collector is not reading this container (or file), or the app never writes it |
-| `vmMetrics` | node exporter's target for this pod's node is up and has scraped samples | the node has no exporter, or nothing scrapes it |
+| `vmMetrics` | node exporter's target for this pod's node is up, the node label matches exactly, and the store holds scraped samples for that target | the node has no exporter, nothing scrapes it, or only the target's own `up` series exists |
 | `podMetrics` | kube-state-metrics carries a series for this pod's UID | kube-state-metrics is missing or not watching the namespace |
-| `applicationMetrics` | a target selects this pod, on the declared port, at the declared path, is up, and the store holds series from the pod | nothing scrapes the endpoint, or it serves a different path |
-| `exporters` | the exporter container is in the live pod spec and the declared `successMetric` exists | the sidecar was patched out, or it is not scraped |
+| `applicationMetrics` | a target selects this pod, on the declared port, at the declared path, is up, has `scrape_samples_scraped > 0`, and the store holds series carrying the pod's UID | nothing scrapes the endpoint, it serves a different path, it scrapes nothing, or the series cannot be tied to this replica |
+| `exporters` | the exporter container is in the live pod spec, and the declared `successMetric` reports **1** for this pod's namespace and UID | the sidecar was patched out, is not scraped, or the exporter reports itself down |
 | `extraMonitoring` | the declared rule is loaded in the rules API and the declared probe reports success | the rule never reached the collector, or the probe fails |
 
-Two more, per run:
+Two more, per workload and per run:
 
-- **`namespace/<pod>/is-accounted-for`** — every pod in the release namespace resolves to a
-  workload the chart renders, through the `helm-gate/workload` annotation and an owner reference. A
-  pod with no annotation, an annotation no contract entry matches, or no owner is a MISS. This needs
-  one release per namespace; where the policy cannot promise that, the requirement is INDETERMINATE
-  rather than guessed at.
+- **`pods/<workload>/replica-count`** — the number of Ready pods is at least the replicas the render
+  declares. One Ready pod does not verify a workload that declares three.
+- **`namespace/<pod>/is-accounted-for`** — the pod's owner chain has to resolve to a controller this
+  release renders (a Deployment's pods resolve through their ReplicaSet), and the pod's
+  `helm-gate/workload` annotation has to agree with it. A pod of a rendered controller with no
+  annotation, or with the wrong one, is a MISS. A pod that resolves to nothing is INDETERMINATE: it
+  may belong to another release sharing the namespace, so the policy's one-release-per-namespace
+  promise is what failed, not this app.
 - **`release/revision-is-synced`** — when `--argocd-app` is given, the Application is Synced,
   Healthy, and at the revision being judged. Without it the requirement is a SKIP, and the report
   says nothing proved the running pods are this revision.
 
-Binding, before any signal is believed: the running pod's containers and images must equal the
-render, and the pod must be Ready. With `imageBinding: digest` in the policy, every image must also
-be pinned by digest, because a tag can resolve to a different image than the one verified.
+Binding, before any signal is believed: the pod must be Ready, its containers and images must equal
+the render, and it must carry the two annotations its chart stamps on the pod template:
+
+| annotation | what it is | why |
+| --- | --- | --- |
+| `helm-gate/contract-hash` | sha256 of the contract block of the chart that renders the workload | proves the pod was rendered from this contract, not an older one |
+| `helm-gate/config-checksum` | sha256 of that chart's values, minus the contract | proves the pod was rendered from this configuration |
+
+The verifier recomputes both from the values it loads, in the same canonical form the template
+reaches with `toJson | sha256sum`: sorted keys, no spaces, Go's HTML escaping. A missing stamp or a
+stamp that does not match is INDETERMINATE, because the pod is not provably the release that was
+verified; it is not a verdict on the app. Each chart owns its workloads' contract, so the datastore
+subchart carries its own block and stamps the hash of that block.
+
+With `imageBinding: digest` in the policy, every image must also be pinned by digest, because a tag
+can resolve to a different image than the one verified.
 
 ## What it fails on, and what it refuses to decide
 
@@ -52,7 +68,13 @@ be pinned by digest, because a tag can resolve to a different image than the one
 | ERROR | 3 | the verifier was called wrongly, or the contract or policy is malformed |
 
 A SKIP exists only where the policy grants an exemption. A SKIP is printed as `skip` and counted
-apart from the verified requirements, because an exemption is not a verification.
+apart from the verified requirements, because an exemption is not a verification. A requirement that
+was never evaluated, such as the release check when no `--argocd-app` is named, is counted
+separately as `not checked`, so it cannot be read as an exemption either. Rows the policy does not
+require are printed as `n/r` and left out of every count.
+
+Which classes are mandatory is the policy's decision, not the chart's: `policy.mandatory` lists the
+classes a workload must declare, and a class the policy leaves out costs nothing when it is absent.
 
 ## How to run it
 
@@ -77,8 +99,9 @@ python3 verifier/verify.py promotion \
 python3 -m unittest discover -s tests -p 'test_verifier.py' -v
 ```
 
-The verifier renders the synced revision itself (`helm template`), so a pod spec is never compared
-against a render the chart wrote. `--manifests FILE` skips helm and reads a render that was produced
+The verifier renders the synced revision itself (`helm template`), with the same `--values` files it
+read the contract from, so a pod spec is never compared against a render the chart wrote and the
+render never comes from a different set of values than the verdict. `--manifests FILE` skips helm and reads a render that was produced
 elsewhere; the tests use it so they need no helm and no cluster.
 
 ## What is stubbed, and what is assumed
@@ -89,11 +112,11 @@ elsewhere; the tests use it so they need no helm and no cluster.
   the tests drive fake HTTP stores with the same shapes.
 - **Collector adapters are a policy table.** `policy.yaml` says which job name, node label and log
   field a collector uses. A collector with no adapter makes its requirements INDETERMINATE.
-- **Per-replica evidence needs two relabels that do not exist yet.** The metrics store must carry
-  the pod's UID (or a name that is stable enough) on scrape targets, and the log store must carry
-  `pod`/`namespace`/`container` fields. The metrics checks ask for `kube_pod_info{uid=...}` and the
-  log checks ask by pod name; both are stated preconditions in the policy, not assumptions the code
-  papers over.
+- **Per-replica evidence needs two fields the stores must carry.** The metrics store must carry the
+  pod's UID as a `uid` label on scrape targets and on the series it scrapes; `monitoring/prometheus.yaml`
+  gained that relabel (`__meta_kubernetes_pod_uid` to `uid`). The log store must carry `pod`,
+  `namespace`, `container` and `pod_uid` fields; the log checks ask by all four. A target without the
+  UID label makes its metrics requirement INDETERMINATE rather than satisfied by a name.
 - **RBAC is not created here.** The verifier needs `get/list` on pods in the release namespace and
   on the Argo Application, plus read access to both stores. It is meant to run from the platform's
   own Application with its own ServiceAccount, not from the chart being judged.
@@ -111,12 +134,21 @@ so it produces no verdict for a release stuck in CrashLoopBackOff, and a hook ru
 so it cannot block one. Recommendation: platform mode, with the chart's hook kept only as a
 notification trigger.
 
+**1b. Whether an image is bound by tag or by digest.** `policy.yaml` sets `imageBinding: tag` so the
+demo can run before its chart pins digests; the contract decided digest, and flipping that one line
+is the change. In digest mode a tag-only image is a FAIL, because the running pod cannot be bound to
+the verified image. The verdict record is keyed on digests either way, and a promotion that names a
+tag instead of a digest is INDETERMINATE.
+
 **2. Where "mandatory" lives.** `--policy-source platform` (default) reads the mandatory classes
 and the exemptions from a file the application does not own. `--policy-source app` accepts a policy
 inside the chart's own tree and marks the run self-certified; it refuses a policy path outside the
 chart, so the switch cannot be used to pretend. The chart can only *ask* for an exemption, with a
 reason; the policy grants it, with an owner and an expiry, and an expired or missing grant is a
 FAIL. Recommendation: platform policy. A chart that carries its own rules can delete them, which
-makes the gate self-certification.
+makes the gate self-certification. A self-certified verdict now says so in its record and in its
+JSON, and a promotion reading one prints the warning, so it cannot be mistaken for a platform
+verdict. Whether `--policy-source app` should be allowed to exist at all is a decision for the
+platform owner, not something this branch settles.
 
 Both switches are one flag each and both paths are tested.

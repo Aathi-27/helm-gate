@@ -29,6 +29,8 @@ spec:
         app: {{ .Release.Name }}-datastore
       annotations:
         helm-gate/workload: datastore
+        helm-gate/contract-hash: {{ .Values.contract | toJson | sha256sum }}
+        helm-gate/config-checksum: {{ omit .Values "contract" | toJson | sha256sum }}
     spec:
       containers:
         - name: datastore

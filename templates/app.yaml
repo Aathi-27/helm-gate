@@ -41,6 +41,8 @@ spec:
         app: {{ .Release.Name }}-web
       annotations:
         helm-gate/workload: web
+        helm-gate/contract-hash: {{ .Values.contract | toJson | sha256sum }}
+        helm-gate/config-checksum: {{ omit .Values "contract" | toJson | sha256sum }}
         prometheus.io/scrape: {{ .Values.app.metrics.enabled | quote }}
         prometheus.io/port: {{ .Values.app.ports.metrics | quote }}
         prometheus.io/path: {{ .Values.app.metrics.path | quote }}
